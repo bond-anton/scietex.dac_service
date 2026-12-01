@@ -308,6 +308,8 @@ async def test_write_by_code(fake_parts) -> None:
     # The output is computed from the code and the span, so even a readable
     # part reports it without a second bus transaction.
     assert response.output == pytest.approx(1234 * 3.3 / 4095)
+    # No fit is configured, so the register span produced the volts.
+    assert response.calibrated is False
     assert _device(registry).channels[1].value == 1234
 
 
@@ -323,6 +325,7 @@ async def test_write_by_output(fake_parts) -> None:
     response = _decode(result, DacWriteResponse)
     assert response.code == round(1.65 / 3.3 * 4095)
     assert response.output == pytest.approx(response.code * 3.3 / 4095)
+    assert response.calibrated is False
     assert _device(registry).channels[0].value == response.code
 
 
@@ -338,6 +341,7 @@ async def test_write_reports_output_for_a_write_only_part(fake_parts) -> None:
     response = _decode(result, DacWriteResponse)
     assert response.code == round(1.65 / 3.3 * 4095)
     assert response.output == pytest.approx(response.code * 3.3 / 4095)
+    assert response.calibrated is False
 
 
 @pytest.mark.asyncio
@@ -442,6 +446,7 @@ async def test_write_with_output_applies_active_calibration(fake_parts) -> None:
     expected_code = round((2.5 - _ACTIVE_CALIBRATION.offset_v) / _ACTIVE_CALIBRATION.step_v)
     assert response.code == expected_code
     assert response.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * expected_code + _ACTIVE_CALIBRATION.offset_v)
+    assert response.calibrated is True
     assert _device(registry).channels[0].value == expected_code
 
     # Beyond the fit's range the code clamps; the echo is the model's value at
@@ -467,6 +472,9 @@ async def test_write_with_raw_code_bypasses_calibration(fake_parts) -> None:
     response = _decode(result, DacWriteResponse)
     assert response.code == 100
     assert response.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * 100 + _ACTIVE_CALIBRATION.offset_v)
+    # The request did not use the fit, but the echoed volts did, so the flag
+    # describes the echo rather than the request form.
+    assert response.calibrated is True
     assert _device(registry).channels[0].value == 100
 
 
@@ -516,6 +524,7 @@ async def test_non_positive_step_falls_back_to_the_nominal_span(fake_parts, capl
     response = _decode(result, DacWriteResponse)
     assert response.code == round(1.65 / 5.0 * 4095)
     assert response.output == pytest.approx(response.code * 5.0 / 4095)
+    assert response.calibrated is False
     assert "not positive" in caplog.text
 
 

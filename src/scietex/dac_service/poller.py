@@ -102,11 +102,15 @@ class DacChannelState(msgspec.Struct):
     the telemetry builder reads them without a copy. ``value`` mirrors ``code``
     as a float for charting; ``output`` stays ``None`` when the part has no
     reference, so the UI renders a dash instead of a guessed zero.
+    ``calibrated`` is the provenance of ``output``: an active fit produced it,
+    or the nominal register span did. It is copied from the reading, so a
+    consumer never re-derives it from a configuration that may have changed.
     """
 
     value: float | None = None
     code: int | None = None
     output: float | None = None
+    calibrated: bool = False
     ts: datetime | None = None
     error: str | None = None
 
@@ -308,6 +312,7 @@ class DacPoller:
         channel_state.value = float(reading.code)
         channel_state.code = reading.code
         channel_state.output = reading.output
+        channel_state.calibrated = reading.calibrated
         channel_state.ts = now
         channel_state.error = None
         state.state = STATE_OK
@@ -328,6 +333,7 @@ class DacPoller:
         channel_state.value = None
         channel_state.code = None
         channel_state.output = None
+        channel_state.calibrated = False
         channel_state.ts = now
         channel_state.error = str(exc)
         self._logger.warning("Failed to read DAC %s[%d]: %s", device_id, channel, exc)

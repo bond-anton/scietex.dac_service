@@ -9,11 +9,18 @@ from fake_worker import FailingClient, FakeDacWorker, RecordingClient
 from glide import ExpiryType, RequestError
 
 from scietex.dac_service import telemetry as telemetry_module
-from scietex.dac_service.config import DacDeviceSettings, DacServiceSettings
+from scietex.dac_service.config import (
+    DacCalibrationSettings,
+    DacChannelSettings,
+    DacDeviceSettings,
+    DacServiceSettings,
+)
 from scietex.dac_service.dac_worker import DacWorker
 from scietex.dac_service.devices import DacDeviceRegistry
 from scietex.dac_service.poller import DacPoller
 from scietex.dac_service.telemetry import (
+    QUALITY_CALIBRATED,
+    QUALITY_NOMINAL,
     SCHEMA_VERSION,
     TELEMETRY_INTERVAL,
     TELEMETRY_TTL,
@@ -176,6 +183,95 @@ async def test_output_stays_none_without_reference(fake_parts) -> None:
     assert channel["output"] is None
 
 
+#: A fit as the plugin would push it: absolute volts per code, code-0 offset
+#: absorbed, informational slope from the 5 V span.
+_ACTIVE_CALIBRATION = DacCalibrationSettings(slope=0.981154, step_v=0.019238, offset_v=0.01978)
+
+
+def _calibrated_settings(step_v: float = _ACTIVE_CALIBRATION.step_v) -> DacServiceSettings:
+    """One FAKE device whose channel 0 carries a fit with the given step."""
+    return DacServiceSettings(
+        devices={
+            "dac0": DacDeviceSettings(
+                type="FAKE",
+                reference=5.0,
+                channels=[
+                    DacChannelSettings(
+                        channel=0,
+                        calibration=msgspec.structs.replace(_ACTIVE_CALIBRATION, step_v=step_v),
+                    )
+                ],
+            )
+        }
+    )
+
+
+async def _poll_channel_zero(settings: DacServiceSettings, code: int) -> dict:
+    """Sample channel 0 once at ``code`` and return its telemetry entry."""
+    registry = _registry(settings)
+    registry.get("dac0").channels[0].value = code
+    poller = _poller(registry, settings)
+    await poller.start()
+    try:
+        assert await poller._read_and_publish("dac0", 0) is True
+    finally:
+        await poller.stop()
+    payload = build_telemetry(FakeDacWorker(settings=settings, registry=registry, poller=poller))
+    return payload["devices"]["dac0"]["channels"]["0"]
+
+
+@pytest.mark.asyncio
+async def test_quality_is_calibrated_when_a_fit_produced_the_output(fake_parts) -> None:
+    """A fit's volts are reported with the quality that names the fit."""
+    channel = await _poll_channel_zero(_calibrated_settings(), 100)
+
+    assert channel["quality"] == "calibrated"
+    assert channel["output"] == pytest.approx(_ACTIVE_CALIBRATION.step_v * 100 + _ACTIVE_CALIBRATION.offset_v)
+
+
+@pytest.mark.asyncio
+async def test_quality_is_nominal_without_a_fit(fake_parts) -> None:
+    """No fit: the register span's volts are reported as nominal."""
+    channel = await _poll_channel_zero(
+        DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE", reference=5.0)}), 100
+    )
+
+    assert channel["quality"] == "nominal"
+    assert channel["output"] == pytest.approx(5.0 * 100 / 4095)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step_v", [0.0, -0.01])
+async def test_quality_is_nominal_for_a_corrupt_fit(fake_parts, step_v) -> None:
+    """A non-positive step cannot produce volts, so the span does and says so."""
+    channel = await _poll_channel_zero(_calibrated_settings(step_v), 100)
+
+    assert channel["quality"] == "nominal"
+    assert channel["output"] == pytest.approx(5.0 * 100 / 4095)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_clears_the_quality_with_the_output(fake_parts) -> None:
+    """A failed frame drops the output and with it the provenance of a fit."""
+    settings = _calibrated_settings()
+    registry = _registry(settings)
+    channel = ToggleChannel(code=100)
+    registry.get("dac0").channels = (channel,)
+    poller = _poller(registry, settings)
+    await poller.start()
+    try:
+        await poller._read_and_publish("dac0", 0)
+        channel.exc = OSError("bus error")
+        await poller._read_and_publish("dac0", 0)
+    finally:
+        await poller.stop()
+
+    worker = FakeDacWorker(settings=settings, registry=registry, poller=poller)
+    entry = build_telemetry(worker)["devices"]["dac0"]["channels"]["0"]
+    assert entry["output"] is None
+    assert entry["quality"] == "nominal"
+
+
 @pytest.mark.asyncio
 async def test_error_threshold_flips_state_and_recovery_clears_it(fake_parts) -> None:
     """Consecutive failures reach the threshold; one success restores the device."""
@@ -270,3 +366,8 @@ def test_state_constants_are_the_contract() -> None:
     assert telemetry_module.STATE_OK == "ok"
     assert telemetry_module.STATE_ERROR == "error"
     assert telemetry_module.STATE_STOPPED == "stopped"
+
+
+def test_quality_constants_match_the_api_vocabulary() -> None:
+    """The quality strings are the API's ``calibration_quality`` literals."""
+    assert (QUALITY_CALIBRATED, QUALITY_NOMINAL) == ("calibrated", "nominal")

@@ -87,7 +87,7 @@ rules, and validation behavior.
 |---|---|---|---|
 | `dac:list` | control | `device_id` (optional; omit to list all) | `devices[]` with `device_id`, `type`, `available`, `error`, `channels`, `resolution`, `max_code`, `unit`, `reference`, `readable` |
 | `dac:read` | data | `device_id`, `channel` (default `0`) | `device_id`, `channel`, `code`, `unit`, `reference`, `max_code` |
-| `dac:write` | data | `device_id`, `channel` (default `0`), exactly one of `code` / `output` | `device_id`, `channel`, `code`, `output`, `unit`, `max_code` |
+| `dac:write` | data | `device_id`, `channel` (default `0`), exactly one of `code` / `output` | `device_id`, `channel`, `code`, `output`, `calibrated`, `unit`, `max_code` |
 | `dac:configure` | control | `device_id`, optional `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output` | `device_id`, `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output_enabled` |
 | `dac:status` | control | `device_id` | geometry, `last_written[]`, `status`, `control` |
 | `dac:calibrate` | data | `device_id`, `adc_service`, `adc_device`, `adc_channel`, `run_id`, `codes`; optional `channel` (default `0`), `settle_ms` (`5`), `samples_per_point` (`1`), `call_timeout_s` (`15`) | `device_id`, `channel`, `code_before`, `restored`, `points`, `fit` |
@@ -122,10 +122,13 @@ The worker publishes to
 `scietex:DacService:<instance_id>:telemetry` — msgpack, every 2.0 s, with a 6 s
 TTL (so a single missed beat does not expire the key). The snapshot lists every
 configured device with its open state, `type`, `channel_count` (the part's output
-count, omitted when the device never opened), and per-channel `code`, `output`,
-and `unit`. Channel entries come from the in-memory last-written cache; the bus
-is never touched during a telemetry tick, and a channel that was never written
-has no entry. Telemetry payload revision 3 carries `channel_count`.
+count, omitted when the device never opened), and per-channel `value`, `code`,
+`output`, `quality`, `ts`, and `error`. `quality` is `calibrated` when an active
+fit produced the `output` volts and `nominal` when the register span did — no fit
+configured, or a corrupt one with a non-positive step. Channel entries come from the in-memory
+last-written cache; the bus is never touched during a telemetry tick, and a
+channel that was never written has no entry. Telemetry payload revision 4
+carries the per-channel `quality`.
 
 ## Documentation
 

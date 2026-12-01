@@ -1,11 +1,15 @@
 """``dac:write`` data-plane task: set one channel by code or by output value.
 
 The request carries exactly one of ``code`` and ``output``. A code goes through
-the HAL's raw-code path, which validates the range, and bypasses calibration
-entirely: a raw code names the register value, not a target output. An output
+the HAL's raw-code path, which validates the range, and bypasses the fit's
+inversion: a raw code names the register value, not a target output. An output
 is inverted through the channel's active fit when one is configured, and
 through the HAL's affine, clamped path otherwise, so a value slightly beyond
 the span writes the span's end instead of being rejected.
+
+The response pairs the realized output with ``calibrated``: whether an active
+fit produced those volts or the nominal register span did. A consumer that only
+consumes volts reads the pair and never inspects the code or the fit.
 
 A write is refused while a calibration sweep owns the channel: the sweep both
 drives the code and restores it, so a concurrent write would corrupt the
@@ -29,7 +33,14 @@ from scietex.service.task_handler import (
     TaskResult,
 )
 
-from ..devices import ChannelCalibrating, DacDeviceRegistry, _code_for_output, _output_for_code, read_cached_channel
+from ..devices import (
+    ChannelCalibrating,
+    DacDeviceRegistry,
+    _code_for_output,
+    _output_for_code,
+    calibration_applies,
+    read_cached_channel,
+)
 from ..poller import DacPoller
 from ._request import decode_request, error_result, ok_result, require_exactly_one
 
@@ -66,6 +77,10 @@ class DacWriteResponse(msgspec.Struct, frozen=True):
         output: Output in the channel's unit. It is computed from the code and
             the active fit without a register read, so it is ``None`` only when
             an uncalibrated channel has no reference.
+        calibrated: Whether an active fit produced ``output``. ``False`` means
+            the nominal register span did — no fit is configured, or the
+            configured one is corrupt. The caller reads this instead of
+            re-deriving the choice from a configuration it does not own.
         unit: Output unit symbol the channel drives.
         max_code: Largest raw code the channel accepts.
     """
@@ -74,6 +89,7 @@ class DacWriteResponse(msgspec.Struct, frozen=True):
     channel: int
     code: int
     output: float | None
+    calibrated: bool
     unit: str
     max_code: int
 
@@ -120,13 +136,14 @@ class DacWriteHandler(TaskHandler):
             if self._devices.is_calibrating(request.device_id, request.channel):
                 raise ChannelCalibrating(request.device_id, request.channel)
             calibration = self._devices.calibration(request.device_id, request.channel)
+            fit = calibration if calibration_applies(calibration) else None
             if request.code is not None:
                 channel.value = request.code
             else:
                 output_value = request.output
                 assert output_value is not None, "require_exactly_one guarantees an output target"
-                if calibration is not None and calibration.step_v > 0:
-                    channel.value = _code_for_output(channel, output_value, calibration)
+                if fit is not None:
+                    channel.value = _code_for_output(channel, output_value, fit)
                 else:
                     if calibration is not None:
                         # A corrupt model must not brick the channel: report it
@@ -146,7 +163,11 @@ class DacWriteHandler(TaskHandler):
             # The fit (or the nominal span) is applied here instead of reading
             # `DACChannel.output`, which would ask a readable part for a second
             # bus transaction.
-            output = _output_for_code(channel, code, calibration)
+            output = _output_for_code(channel, code, fit)
+            # A raw-code write bypasses the fit for the code, but its echoed
+            # volts still come from the fit when one applies, so the flag
+            # describes the echo, not the request form.
+            calibrated = fit is not None
         except Exception as exc:
             return error_result(exc)
         self._devices.record_write(request.device_id, request.channel, code, output)
@@ -162,6 +183,7 @@ class DacWriteHandler(TaskHandler):
                 channel=request.channel,
                 code=code,
                 output=output,
+                calibrated=calibrated,
                 unit=str(channel.unit),
                 max_code=channel.max_code,
             )

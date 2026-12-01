@@ -12,10 +12,10 @@ starting.
 per-channel sampling plan the poll loop consumes. `read_channel` reads a register
 over the bus and `read_cached_channel` answers from the write cache; both share
 `ChannelReading`, so a polled, an on-demand, and a just-written value are scaled
-the same way. Bus reads take the per-device lock so the poll loop and an
-on-demand task never interleave two SPI transactions on one chip select. The
-registry itself stays synchronous and not thread-safe; the HAL reads are
-blocking bus transactions by design.
+the same way and report the same quality flag for that scaling. Bus reads take
+the per-device lock so the poll loop and an on-demand task never interleave two
+SPI transactions on one chip select. The registry itself stays synchronous and
+not thread-safe; the HAL reads are blocking bus transactions by design.
 """
 
 import asyncio
@@ -24,6 +24,7 @@ import logging
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import TypeGuard
 
 from scietex.hal import dac as hal
 
@@ -498,12 +499,19 @@ class DacDeviceRegistry:
 
 @dataclass(frozen=True)
 class ChannelReading:
-    """One channel's state: the raw code and the output it maps to."""
+    """One channel's state: the raw code, the output it maps to, and its source.
+
+    ``calibrated`` says which model produced ``output``: an active fit, or the
+    nominal register span. It travels with the reading because the two are
+    computed together, and a consumer must never have to re-derive the choice
+    from the configuration that has since changed.
+    """
 
     device_id: str
     channel: int
     code: int
     output: float | None
+    calibrated: bool
 
 
 def _nominal_output_for_code(channel: hal.DACChannel, code: int) -> float | None:
@@ -527,6 +535,17 @@ def _nominal_output_for_code(channel: hal.DACChannel, code: int) -> float | None
     return min(max(level, lower), reference)
 
 
+def calibration_applies(calibration: DacCalibrationSettings | None) -> TypeGuard[DacCalibrationSettings]:
+    """Whether ``calibration`` is a fit the worker can apply to a code.
+
+    This is the single definition of a usable fit: present, with a positive
+    ``step_v``. A non-positive step is a corrupt model and is treated as "no
+    calibration" everywhere — the write path, the code-to-output conversion, and
+    the quality flag that tells a consumer which model produced the volts.
+    """
+    return calibration is not None and calibration.step_v > 0
+
+
 def _output_for_code(
     channel: hal.DACChannel,
     code: int,
@@ -539,7 +558,7 @@ def _output_for_code(
     ignored here as well as in the write path, so telemetry never reports volts
     derived from a fit that cannot be applied.
     """
-    if calibration is None or calibration.step_v <= 0:
+    if not calibration_applies(calibration):
         return _nominal_output_for_code(channel, code)
     return calibration.step_v * code + calibration.offset_v
 
@@ -566,6 +585,7 @@ def _reading(
         channel=channel,
         code=code,
         output=_output_for_code(hal_channel, code, calibration),
+        calibrated=calibration_applies(calibration),
     )
 
 

@@ -579,7 +579,9 @@ async def test_read_channel_reads_the_register_and_scales_it(registry: DacDevice
 
     reading = await read_channel(registry, "dac0", 1)
 
-    assert reading == ChannelReading(device_id="dac0", channel=1, code=2048, output=pytest.approx(2048 * 3.3 / 4095))
+    assert reading == ChannelReading(
+        device_id="dac0", channel=1, code=2048, output=pytest.approx(2048 * 3.3 / 4095), calibrated=False
+    )
 
 
 @pytest.mark.asyncio
@@ -610,7 +612,9 @@ async def test_read_cached_channel_answers_from_the_write_cache(registry: DacDev
 
     reading = await read_cached_channel(registry, "dac0", 0)
 
-    assert reading == ChannelReading(device_id="dac0", channel=0, code=100, output=pytest.approx(100 * 3.3 / 4095))
+    assert reading == ChannelReading(
+        device_id="dac0", channel=0, code=100, output=pytest.approx(100 * 3.3 / 4095), calibrated=False
+    )
 
 
 @pytest.mark.asyncio
@@ -632,4 +636,4 @@ async def test_read_cached_channel_falls_back_to_the_shadow_code_of_a_write_only
 
     reading = await read_cached_channel(registry, "dac0", 0)
 
-    assert reading == ChannelReading(device_id="dac0", channel=0, code=0, output=0.0)
+    assert reading == ChannelReading(device_id="dac0", channel=0, code=0, output=0.0, calibrated=False)

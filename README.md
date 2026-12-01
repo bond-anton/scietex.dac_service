@@ -124,7 +124,7 @@ and reports the cached code. The potentiometers additionally take `r_ab` and
 | `dac:status` | control | `device_id` | `device_id`, `type`, `available`, `error`, `readable`, `channels`, `resolution`, `max_code`, `unit`, `reference`, `last_written[]`, `status`, `control` |
 | `dac:configure` | control | `device_id`, optional `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output` | `device_id`, `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output_enabled` |
 | `dac:read` | data | `device_id`, optional `channel` | `device_id`, `channel`, `code`, `unit`, `reference`, `max_code` |
-| `dac:write` | data | `device_id`, optional `channel`, exactly one of `code`/`output` | `device_id`, `channel`, `code`, `output`, `unit`, `max_code` |
+| `dac:write` | data | `device_id`, optional `channel`, exactly one of `code`/`output` | `device_id`, `channel`, `code`, `output`, `calibrated`, `unit`, `max_code` |
 
 `dac:configure` is only supported by parts that expose a control register; a
 part without one answers `DAC_CONFIGURE_UNSUPPORTED`. A configured device that
@@ -141,7 +141,9 @@ opened), and the channel state left by the last successful write. It is built
 from the registry's last-written cache and live channel objects only: a
 telemetry tick never touches the bus, so it cannot disturb an in-flight write,
 and a write-only part still reports state. A device that was never written
-reports no channels rather than fabricated zeros. The payload revision is 3.
+reports no channels rather than fabricated zeros. Each channel entry carries
+`quality` — `calibrated` when an active fit produced `output`, `nominal` when
+the register span did (no fit, or a corrupt one). The payload revision is 4.
 
 ## Container and quadlet
 
