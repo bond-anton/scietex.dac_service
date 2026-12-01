@@ -40,6 +40,9 @@ class FakeDacChannel:
         #: When set, the next code write raises it, standing in for a channel
         #: whose output is disabled or whose bus rejects the frame.
         self.write_error: Exception | None = None
+        #: When set, every accepted write is appended as ``("write", code)`` so
+        #: a test can assert a sweep's order against its sleeps and reads.
+        self.events: list[tuple[str, object]] | None = None
 
     @property
     def value(self) -> int:
@@ -52,6 +55,8 @@ class FakeDacChannel:
         if not 0 <= code <= self._max_code:
             raise DACCodeError(f"Expected a code within 0..{self._max_code}, got {code}")
         self._value = code
+        if self.events is not None:
+            self.events.append(("write", code))
 
     @property
     def unit(self) -> str:

@@ -21,12 +21,13 @@ blocking bus transactions by design.
 import asyncio
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from scietex.hal import dac as hal
 
-from .config import DacDeviceSettings, DacServiceSettings
+from .config import DacCalibrationSettings, DacDeviceSettings, DacServiceSettings, strip_calibration
 
 #: Hard bounds on a sampling period. Below 100 ms one converter's blocking
 #: transaction would starve the event loop; above an hour the cadence is
@@ -59,6 +60,19 @@ class DeviceNotFound(KeyError):
 
 class ChannelNotFound(KeyError):
     """The device has no output channel at that index."""
+
+
+class ChannelCalibrating(RuntimeError):
+    """The channel is owned by a calibration sweep and cannot take a write.
+
+    Retryable: the sweep restores the channel and releases the guard when it
+    finishes, so the same write succeeds a moment later.
+    """
+
+    def __init__(self, device_id: str, channel: int) -> None:
+        super().__init__(f"Channel {device_id!r}[{channel}] is being calibrated")
+        self.device_id = device_id
+        self.channel = channel
 
 
 class DeviceUnavailable(RuntimeError):
@@ -234,6 +248,10 @@ class DacDeviceRegistry:
         # handlers. An SPI transaction is not re-entrant on a chip select, so
         # two readers of the same converter must queue, not interleave.
         self._locks: dict[str, asyncio.Lock] = {}
+        # Channels a calibration sweep currently owns. The set lives on the
+        # registry, not on a HAL object, so it survives a calibration-only
+        # config apply and the sweep still holds its channel.
+        self._calibrating: set[tuple[str, int]] = set()
 
     @property
     def errors(self) -> Mapping[str, str]:
@@ -262,10 +280,18 @@ class DacDeviceRegistry:
         deliberately requires a live device: a rebuild after every device
         failed retries the hardware instead of caching the failure.
 
+        A settings change that touches only calibration is also a no-op apart
+        from adopting the new tree: the fit is pure metadata, so closing the
+        devices would invalidate the channel objects a running sweep holds and
+        reset the write cache to power-on state for no hardware reason.
+
         Args:
             settings: The merged settings to realize.
         """
         if self._settings == settings and self._devices:
+            return
+        if self._settings is not None and self._devices and strip_calibration(self._settings) == strip_calibration(settings):
+            self._settings = settings
             return
         old = self._devices
         self._devices = {}
@@ -370,6 +396,50 @@ class DacDeviceRegistry:
         device = self._devices.get(device_id)
         return None if device is None else len(device.channels)
 
+    def calibration(self, device_id: str, channel: int) -> DacCalibrationSettings | None:
+        """Return the active fit configured for one channel, if any.
+
+        A metadata lookup: an unknown device or channel has no fit rather than
+        raising, because the caller resolves the live channel separately and
+        that accessor owns the error taxonomy. A duplicate channel row resolves
+        to the first one, matching the poll plan's first-row-wins rule.
+        """
+        settings = self._settings
+        if settings is None:
+            return None
+        device = settings.devices.get(device_id)
+        if device is None:
+            return None
+        for row in device.channels:
+            if row.channel == channel:
+                return row.calibration
+        return None
+
+    def is_calibrating(self, device_id: str, channel: int) -> bool:
+        """Return whether a calibration sweep currently owns the channel."""
+        return (device_id, channel) in self._calibrating
+
+    @asynccontextmanager
+    async def calibration_guard(self, device_id: str, channel: int) -> AsyncGenerator[None, None]:
+        """Own one channel for the duration of a calibration sweep.
+
+        A second sweep, and every ``dac:write`` that checks
+        `is_calibrating`, is rejected with `ChannelCalibrating` instead of
+        corrupting the sweep's measurement or its restore. The guard releases
+        on exit even when the sweep raises.
+
+        Raises:
+            ChannelCalibrating: The channel is already being calibrated.
+        """
+        key = (device_id, channel)
+        if key in self._calibrating:
+            raise ChannelCalibrating(device_id, channel)
+        self._calibrating.add(key)
+        try:
+            yield
+        finally:
+            self._calibrating.discard(key)
+
     def poll_targets(self) -> list[tuple[str, hal.DAC]]:
         """Open devices whose settings entry has ``poll=True``, in settings order."""
         if self._settings is None:
@@ -436,13 +506,18 @@ class ChannelReading:
     output: float | None
 
 
-def _output_for_code(channel: hal.DACChannel, code: int) -> float | None:
-    """Scale ``code`` onto the channel's span without touching the bus.
+def _nominal_output_for_code(channel: hal.DACChannel, code: int) -> float | None:
+    """Scale ``code`` onto the channel's nominal span, ignoring calibration.
 
     ``DACChannel.output`` would ask a readable part for its register again, so
     the span is applied here from the same public bounds it uses. Every part in
     `DAC_PARTS` maps code linearly onto ``lower_bound..reference``; a divider
     with an inverted curve is not among them.
+
+    The ``dac:calibrate`` handler must use this function and never
+    `_output_for_code`: the dispatching form applies the active model, and a
+    fit measured through a calibrated conversion would feed the model it is
+    trying to replace back into its own input.
     """
     reference = channel.reference
     if reference is None:
@@ -452,13 +527,45 @@ def _output_for_code(channel: hal.DACChannel, code: int) -> float | None:
     return min(max(level, lower), reference)
 
 
-def _reading(device_id: str, channel: int, code: int, hal_channel: hal.DACChannel) -> ChannelReading:
-    """Pair a code with the output the channel's current span gives it."""
+def _output_for_code(
+    channel: hal.DACChannel,
+    code: int,
+    calibration: DacCalibrationSettings | None,
+) -> float | None:
+    """Scale ``code`` onto the channel's output, applying the active fit.
+
+    An active fit is absolute, so it replaces the nominal span entirely and
+    needs no reference. A non-positive ``step_v`` is a corrupt model and is
+    ignored here as well as in the write path, so telemetry never reports volts
+    derived from a fit that cannot be applied.
+    """
+    if calibration is None or calibration.step_v <= 0:
+        return _nominal_output_for_code(channel, code)
+    return calibration.step_v * code + calibration.offset_v
+
+
+def _code_for_output(channel: hal.DACChannel, value: float, calibration: DacCalibrationSettings) -> int:
+    """Invert ``value`` through the active fit, clamped to ``0..max_code``.
+
+    ``round`` is Python's banker's rounding; the plugin's display-only copy of
+    this math uses the same rule so the echoed prediction matches the write.
+    """
+    return min(max(round((value - calibration.offset_v) / calibration.step_v), 0), channel.max_code)
+
+
+def _reading(
+    device_id: str,
+    channel: int,
+    code: int,
+    hal_channel: hal.DACChannel,
+    calibration: DacCalibrationSettings | None,
+) -> ChannelReading:
+    """Pair a code with the output its channel's active model gives it."""
     return ChannelReading(
         device_id=device_id,
         channel=channel,
         code=code,
-        output=_output_for_code(hal_channel, code),
+        output=_output_for_code(hal_channel, code, calibration),
     )
 
 
@@ -484,7 +591,7 @@ async def read_channel(
     async with registry.read_lock(device_id):
         hal_channel = registry.channel(device_id, index)
         code = hal_channel.readback()
-    return _reading(device_id, index, code, hal_channel)
+    return _reading(device_id, index, code, hal_channel, registry.calibration(device_id, index))
 
 
 async def read_cached_channel(
@@ -506,11 +613,12 @@ async def read_cached_channel(
         ChannelNotFound: The device has no output at ``index``.
     """
     hal_channel = registry.channel(device_id, index)
+    calibration = registry.calibration(device_id, index)
     cached = registry.last_written_channel(device_id, index)
     if cached is not None:
-        return _reading(device_id, index, cached[0], hal_channel)
+        return _reading(device_id, index, cached[0], hal_channel, calibration)
     if not hal_channel.readable:
-        return _reading(device_id, index, hal_channel.value, hal_channel)
+        return _reading(device_id, index, hal_channel.value, hal_channel, calibration)
     return None
 
 

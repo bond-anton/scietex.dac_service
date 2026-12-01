@@ -26,6 +26,7 @@ from scietex.hal.spi import TransportError
 from scietex.service.task_handler import TaskData, TaskResult
 
 from ..devices import (
+    ChannelCalibrating,
     ChannelNotFound,
     DeviceConfigError,
     DeviceNotFound,
@@ -62,6 +63,7 @@ _ERROR_RULES: tuple[tuple[type[Exception], str, bool], ...] = (
     (msgspec.DecodeError, "INVALID_REQUEST", False),
     (DeviceConfigError, "INVALID_REQUEST", False),
     (ConfigureUnsupported, "DAC_CONFIGURE_UNSUPPORTED", False),
+    (ChannelCalibrating, "CHANNEL_BUSY", True),
     (DACError, "DAC_ERROR", True),
 )
 

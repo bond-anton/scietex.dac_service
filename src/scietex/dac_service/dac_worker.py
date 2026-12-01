@@ -35,7 +35,14 @@ from .config import (
 )
 from .devices import DacDeviceRegistry
 from .poller import DacPoller
-from .task_handlers import DacConfigureHandler, DacListHandler, DacReadHandler, DacStatusHandler, DacWriteHandler
+from .task_handlers import (
+    DacCalibrateHandler,
+    DacConfigureHandler,
+    DacListHandler,
+    DacReadHandler,
+    DacStatusHandler,
+    DacWriteHandler,
+)
 from .telemetry import TELEMETRY_INTERVAL, TELEMETRY_TTL, build_telemetry
 
 
@@ -86,6 +93,15 @@ class DacWorker(ValkeyWorker):
         self.add_task_handler(DacStatusHandler, devices=self._devices)
         self.add_task_handler(DacReadHandler, devices=self._devices)
         self.add_task_handler(DacWriteHandler, devices=self._devices, poller=self._poller)
+        # A calibration sweep drives the codes itself and measures them on an
+        # ADC service, so it needs the late-bound Valkey client and the service
+        # name that keys the progress stream.
+        self.add_task_handler(
+            DacCalibrateHandler,
+            devices=self._devices,
+            client_provider=lambda: self.client,
+            service_name=self.service_name,
+        )
 
     @property
     def dac_settings(self) -> DacServiceSettings | None:

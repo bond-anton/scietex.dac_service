@@ -13,8 +13,8 @@ and their last written channel state.
   from `dac/dac.yml` and opened at startup; a device that fails to open does not
   stop the worker.
 - **Serves the DAC contract as tasks.** Clients submit `dac:list`, `dac:read`,
-  `dac:write`, `dac:configure`, and `dac:status` over Valkey task lanes. Writes
-  and readbacks reach the bus at request time.
+  `dac:write`, `dac:configure`, `dac:status`, and `dac:calibrate` over Valkey
+  task lanes. Writes and readbacks reach the bus at request time.
 - **Runs as a daemon** on the `scietex.service` framework, with signal handling,
   heartbeat, watchdog, and graceful shutdown inherited from `ValkeyWorker`.
 - **Accepts remote configuration** through the framework's config channel — see
@@ -90,6 +90,7 @@ rules, and validation behavior.
 | `dac:write` | data | `device_id`, `channel` (default `0`), exactly one of `code` / `output` | `device_id`, `channel`, `code`, `output`, `unit`, `max_code` |
 | `dac:configure` | control | `device_id`, optional `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output` | `device_id`, `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output_enabled` |
 | `dac:status` | control | `device_id` | geometry, `last_written[]`, `status`, `control` |
+| `dac:calibrate` | data | `device_id`, `adc_service`, `adc_device`, `adc_channel`, `run_id`, `codes`; optional `channel` (default `0`), `settle_ms` (`5`), `samples_per_point` (`1`), `call_timeout_s` (`15`) | `device_id`, `channel`, `code_before`, `restored`, `points`, `fit` |
 
 `dac:write` accepts exactly one of `code` and `output`: a raw code is validated
 against the part's range, an output value is scaled and clamped to the span.
@@ -102,6 +103,18 @@ field keeps its previous value. The response is decoded from the control
 register when the part exposes one, otherwise the applied values are echoed.
 `dac:status` reports the decoded `status` and `control` registers only for parts
 that expose them (the AD54x0 family).
+
+### Calibration
+
+The `dac:calibrate` run sweeps the given raw `codes` on one channel, measures
+each resulting output on an ADC channel of another service through `adc:read`
+(whose `samples` field averages inside one call), fits one affine model,
+restores the channel to the code it found, and appends each point to the live
+stream `scietex:{service}:calibration:{run_id}` (`seq`, `code`, `nominal_v`,
+`measured_v`, `ts`). While a sweep runs, other writes to that channel are
+rejected with `CHANNEL_BUSY`; a calibration-only configuration change does not
+rebuild the device objects. The API owns presets and resolves them to `codes`
+before submitting — the worker never expands a preset.
 
 ## Telemetry
 

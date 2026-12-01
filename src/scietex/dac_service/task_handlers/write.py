@@ -1,15 +1,22 @@
 """``dac:write`` data-plane task: set one channel by code or by output value.
 
 The request carries exactly one of ``code`` and ``output``. A code goes through
-the HAL's raw-code path, which validates the range; an output goes through the
-HAL's affine, clamped path, so a value slightly beyond the span writes the
-span's end instead of being rejected. After a successful write the result is
-also recorded in the registry's last-written cache and reported to the poller,
-which publishes one immediate reading to the channel's stream and updates the
+the HAL's raw-code path, which validates the range, and bypasses calibration
+entirely: a raw code names the register value, not a target output. An output
+is inverted through the channel's active fit when one is configured, and
+through the HAL's affine, clamped path otherwise, so a value slightly beyond
+the span writes the span's end instead of being rejected.
+
+A write is refused while a calibration sweep owns the channel: the sweep both
+drives the code and restores it, so a concurrent write would corrupt the
+measurement or be silently undone. After a successful write the result is also
+recorded in the registry's last-written cache and reported to the poller, which
+publishes one immediate reading to the channel's stream and updates the
 telemetry snapshot — the UI reflects the setpoint without waiting for the next
 tick.
 """
 
+import logging
 from typing import ClassVar
 
 import msgspec
@@ -22,9 +29,11 @@ from scietex.service.task_handler import (
     TaskResult,
 )
 
-from ..devices import DacDeviceRegistry, read_cached_channel
+from ..devices import ChannelCalibrating, DacDeviceRegistry, _code_for_output, _output_for_code, read_cached_channel
 from ..poller import DacPoller
 from ._request import decode_request, error_result, ok_result, require_exactly_one
+
+_LOG = logging.getLogger(__name__)
 
 #: Task name for a single-channel write.
 DAC_WRITE_TASK_NAME = "dac:write"
@@ -54,8 +63,9 @@ class DacWriteResponse(msgspec.Struct, frozen=True):
         device_id: Device that was written.
         channel: Index that was written.
         code: Raw code the channel holds after the write.
-        output: Output in the channel's unit, or ``None`` when it would need a
-            register readback to compute.
+        output: Output in the channel's unit. It is computed from the code and
+            the active fit without a register read, so it is ``None`` only when
+            an uncalibrated channel has no reference.
         unit: Output unit symbol the channel drives.
         max_code: Largest raw code the channel accepts.
     """
@@ -107,18 +117,36 @@ class DacWriteHandler(TaskHandler):
             request = decode_request(task_data, DacWriteRequest)
             require_exactly_one(request, "code", "output")
             channel = self._devices.channel(request.device_id, request.channel)
+            if self._devices.is_calibrating(request.device_id, request.channel):
+                raise ChannelCalibrating(request.device_id, request.channel)
+            calibration = self._devices.calibration(request.device_id, request.channel)
             if request.code is not None:
                 channel.value = request.code
             else:
-                channel.output = request.output
+                output_value = request.output
+                assert output_value is not None, "require_exactly_one guarantees an output target"
+                if calibration is not None and calibration.step_v > 0:
+                    channel.value = _code_for_output(channel, output_value, calibration)
+                else:
+                    if calibration is not None:
+                        # A corrupt model must not brick the channel: report it
+                        # and fall back to the nominal span rather than divide
+                        # by a non-positive step.
+                        _LOG.warning(
+                            "Device %s[%d]: calibration step_v=%r is not positive; using the nominal span",
+                            request.device_id,
+                            request.channel,
+                            calibration.step_v,
+                        )
+                    channel.output = output_value
             # `DACChannel.value` asks the bus only on a readable part; a
             # write-only part returns the code cached by the write above
             # (scietex/hal/dac/channel.py:125-136), so this is bus-free there.
             code = channel.value
-            # `DACChannel.output` reads `value` again, which on a readable part
-            # is a second bus transaction; only the cached write-only path is
-            # bus-free, so only that path can report an output here.
-            output = None if channel.readable else channel.output
+            # The fit (or the nominal span) is applied here instead of reading
+            # `DACChannel.output`, which would ask a readable part for a second
+            # bus transaction.
+            output = _output_for_code(channel, code, calibration)
         except Exception as exc:
             return error_result(exc)
         self._devices.record_write(request.device_id, request.channel, code, output)

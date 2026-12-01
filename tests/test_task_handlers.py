@@ -1,14 +1,23 @@
-"""Tests for the ``dac:list``, ``dac:read``, ``dac:write``, ``dac:configure``, and ``dac:status`` handlers."""
+"""Tests for the ``dac:`` task handlers, including the calibration sweep."""
 
+import asyncio
 import logging
 from uuid import uuid4
 
 import msgspec
 import pytest
 from conftest import RecordingStreamClient
+from glide import RequestError
 
-from scietex.dac_service.config import DacDeviceSettings, DacServiceSettings
+from scietex.dac_service.calibration import DacCalibrateResponse, fit_affine
+from scietex.dac_service.config import (
+    DacCalibrationSettings,
+    DacChannelSettings,
+    DacDeviceSettings,
+    DacServiceSettings,
+)
 from scietex.dac_service.devices import (
+    ChannelCalibrating,
     ChannelNotFound,
     DacDeviceRegistry,
     DeviceConfigError,
@@ -18,11 +27,13 @@ from scietex.dac_service.devices import (
 )
 from scietex.dac_service.poller import DacPoller
 from scietex.dac_service.task_handlers import (
+    DAC_CALIBRATE_TASK_NAME,
     DAC_CONFIGURE_TASK_NAME,
     DAC_LIST_TASK_NAME,
     DAC_READ_TASK_NAME,
     DAC_STATUS_TASK_NAME,
     DAC_WRITE_TASK_NAME,
+    DacCalibrateHandler,
     DacChannelState,
     DacConfigureHandler,
     DacConfigureResponse,
@@ -46,6 +57,7 @@ from scietex.hal.dac import (
 )
 from scietex.hal.spi import TransportClosed, TransportError
 from scietex.service.task_handler import TaskCapabilities, TaskData, TaskHandlerContext
+from scietex.service.valkey import ServiceTaskError
 
 
 def _context() -> TaskHandlerContext:
@@ -108,6 +120,7 @@ def test_error_result_maps_the_dac_taxonomy() -> None:
         (TransportError("bus error"), "TRANSPORT_ERROR", True),
         (DeviceConfigError("bad settings"), "INVALID_REQUEST", False),
         (ConfigureUnsupported("no configure()"), "DAC_CONFIGURE_UNSUPPORTED", False),
+        (ChannelCalibrating("dac0", 0), "CHANNEL_BUSY", True),
         (msgspec.ValidationError("bad type"), "INVALID_REQUEST", False),
         (DACError("generic DAC failure"), "DAC_ERROR", True),
         (OSError("bus error"), "DEVICE_IO_ERROR", True),
@@ -292,8 +305,9 @@ async def test_write_by_code(fake_parts) -> None:
     assert response.code == 1234
     assert response.unit == "V"
     assert response.max_code == 4095
-    # A readable part would need a second bus transaction for the output.
-    assert response.output is None
+    # The output is computed from the code and the span, so even a readable
+    # part reports it without a second bus transaction.
+    assert response.output == pytest.approx(1234 * 3.3 / 4095)
     assert _device(registry).channels[1].value == 1234
 
 
@@ -308,7 +322,7 @@ async def test_write_by_output(fake_parts) -> None:
 
     response = _decode(result, DacWriteResponse)
     assert response.code == round(1.65 / 3.3 * 4095)
-    assert response.output is None
+    assert response.output == pytest.approx(response.code * 3.3 / 4095)
     assert _device(registry).channels[0].value == response.code
 
 
@@ -392,6 +406,119 @@ async def test_write_records_the_last_written_state(fake_parts) -> None:
     assert output == pytest.approx(321 * 3.3 / 4095)
 
 
+#: A fit as the plugin would push it: absolute volts per code, the code 0
+#: offset absorbed, and the informational slope from a 5 V span.
+_ACTIVE_CALIBRATION = DacCalibrationSettings(slope=0.981154, step_v=0.019238, offset_v=0.01978)
+
+
+def _calibrated_settings(
+    calibration: DacCalibrationSettings = _ACTIVE_CALIBRATION,
+    *,
+    channel: int = 0,
+    reference: float = 5.0,
+) -> DacServiceSettings:
+    return DacServiceSettings(
+        devices={
+            "dac0": DacDeviceSettings(
+                type="FAKE",
+                reference=reference,
+                channels=[DacChannelSettings(channel=channel, calibration=calibration)],
+            )
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_with_output_applies_active_calibration(fake_parts) -> None:
+    """An output target is inverted through the fit and echoed as calibrated volts."""
+    registry = _registry(_calibrated_settings())
+    handler = _handler(DacWriteHandler, registry)
+
+    result = await handler.handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 2.5})), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacWriteResponse)
+    expected_code = round((2.5 - _ACTIVE_CALIBRATION.offset_v) / _ACTIVE_CALIBRATION.step_v)
+    assert response.code == expected_code
+    assert response.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * expected_code + _ACTIVE_CALIBRATION.offset_v)
+    assert _device(registry).channels[0].value == expected_code
+
+    # Beyond the fit's range the code clamps; the echo is the model's value at
+    # that code, not the unreachable target.
+    clamped = _decode(
+        await handler.handle(
+            _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 100.0})), capabilities=_capabilities()
+        ),
+        DacWriteResponse,
+    )
+    assert clamped.code == 4095
+    assert clamped.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * 4095 + _ACTIVE_CALIBRATION.offset_v)
+
+
+@pytest.mark.asyncio
+async def test_write_with_raw_code_bypasses_calibration(fake_parts) -> None:
+    """A raw code names the register value; only the echo is calibrated."""
+    registry = _registry(_calibrated_settings())
+    result = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "code": 100})), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacWriteResponse)
+    assert response.code == 100
+    assert response.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * 100 + _ACTIVE_CALIBRATION.offset_v)
+    assert _device(registry).channels[0].value == 100
+
+
+@pytest.mark.asyncio
+async def test_write_without_calibration_is_unchanged(fake_parts) -> None:
+    """With no fit the write is exactly the HAL's own clamped affine path."""
+    registry = _registry(DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE", reference=3.3)}))
+    result = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 1.65})), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacWriteResponse)
+    hal_channel = _device(registry).channels[0]
+    assert response.code == hal_channel.value
+    assert response.output == pytest.approx(hal_channel.output)
+
+
+@pytest.mark.asyncio
+async def test_calibration_never_derails_a_sweep(fake_parts) -> None:
+    """A write racing a sweep is refused retryable, and succeeds once it ends."""
+    registry = _registry(DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE")}))
+    handler = _handler(DacWriteHandler, registry)
+    payload = _json({"device_id": "dac0", "code": 7})
+
+    async with registry.calibration_guard("dac0", 0):
+        busy = await handler.handle(_task(DAC_WRITE_TASK_NAME, payload), capabilities=_capabilities())
+
+        assert (busy.status, busy.error_code, busy.retryable) == ("error", "CHANNEL_BUSY", True)
+        assert _device(registry).channels[0].value == 0
+
+    retried = await handler.handle(_task(DAC_WRITE_TASK_NAME, payload), capabilities=_capabilities())
+    assert _decode(retried, DacWriteResponse).code == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step_v", [0.0, -0.01])
+async def test_non_positive_step_falls_back_to_the_nominal_span(fake_parts, caplog, step_v) -> None:
+    """A corrupt fit is reported and ignored instead of dividing by zero."""
+    corrupt = DacCalibrationSettings(slope=0.0, step_v=step_v, offset_v=0.0)
+    registry = _registry(_calibrated_settings(corrupt))
+
+    with caplog.at_level(logging.WARNING):
+        result = await _handler(DacWriteHandler, registry).handle(
+            _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 1.65})), capabilities=_capabilities()
+        )
+
+    response = _decode(result, DacWriteResponse)
+    assert response.code == round(1.65 / 5.0 * 4095)
+    assert response.output == pytest.approx(response.code * 5.0 / 4095)
+    assert "not positive" in caplog.text
+
+
 def _recording_poller(registry: DacDeviceRegistry, client: RecordingStreamClient) -> DacPoller:
     return DacPoller(
         registry,
@@ -415,7 +542,7 @@ async def test_write_publishes_an_immediate_reading(fake_parts) -> None:
         capabilities=_capabilities(),
     )
 
-    assert _decode(result, DacWriteResponse).output is None
+    assert _decode(result, DacWriteResponse).output == pytest.approx(1234 * 3.3 / 4095)
     [entry] = client.entries
     key, fields, _ = entry
     assert key == "scietex:DacService:inst:dac:dac0:1:readings"
@@ -709,3 +836,375 @@ async def test_status_unknown_device_is_terminal() -> None:
     )
 
     assert (result.status, result.error_code, result.retryable) == ("error", "DEVICE_NOT_FOUND", False)
+
+
+#: The ADC device the sweep is told to read; nothing in this file talks to it.
+_ADC_CALL = {"device_id": "adc0", "channel": 2, "samples": 4}
+
+
+def _calibrate_payload(**overrides: object) -> dict:
+    """A valid ``dac:calibrate`` payload, overridable per test."""
+    payload: dict = {
+        "device_id": "dac0",
+        "adc_service": "adc",
+        "adc_device": "adc0",
+        "adc_channel": 2,
+        "run_id": "run-1",
+        "codes": [0, 128, 255],
+        "settle_ms": 5,
+        "samples_per_point": 4,
+        "call_timeout_s": 7.5,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _recording_capabilities() -> tuple[TaskCapabilities, list[float]]:
+    """Capabilities whose progress reports land in a list."""
+    values: list[float] = []
+
+    async def _record(_task_id, value) -> None:
+        values.append(value)
+
+    return TaskCapabilities(task_id=uuid4(), _write_progress=_record), values
+
+
+class FakeServiceTaskClient:
+    """``ServiceTaskClient`` double: records calls and answers from a volt script.
+
+    ``failures`` scripted failures are raised before any volt is served, so a
+    test can put a transient error on the first call of a point. ``on_call`` and
+    ``release`` let a test act while a sweep is in flight; ``events`` interleaves
+    the read with the channel writes and the settle sleeps.
+    """
+
+    def __init__(
+        self,
+        volts: float | list[float] = 0.0,
+        *,
+        failures: int = 0,
+        retryable: bool = True,
+        on_call=None,
+        release: asyncio.Event | None = None,
+        events: list | None = None,
+    ) -> None:
+        self.volts = [volts] if isinstance(volts, (int, float)) else list(volts)
+        self.failures = failures
+        self.retryable = retryable
+        self.on_call = on_call
+        self.release = release
+        self.events = events
+        self.entered = asyncio.Event()
+        self.calls: list[tuple[str, str, dict, float | None]] = []
+        self._answered = 0
+
+    async def call(self, service: str, task: str, payload: bytes = b"", *, timeout: float | None = None) -> bytes:
+        request = msgspec.json.decode(payload)
+        self.calls.append((service, task, request, timeout))
+        if self.events is not None:
+            self.events.append(("read", request))
+        self.entered.set()
+        if self.on_call is not None:
+            self.on_call(len(self.calls))
+        if self.release is not None:
+            await self.release.wait()
+        if self.failures:
+            self.failures -= 1
+            raise ServiceTaskError("ADC_UNAVAILABLE", "adc input is not available", retryable=self.retryable)
+        voltage = self.volts[min(self._answered, len(self.volts) - 1)]
+        self._answered += 1
+        return msgspec.json.encode({"device_id": "adc0", "channel": 2, "code": 0, "voltage": voltage})
+
+
+class _FailingStreamClient(RecordingStreamClient):
+    """Stream client whose ``fail_on``-th ``xadd`` raises after recording."""
+
+    def __init__(self, fail_on: int) -> None:
+        super().__init__()
+        self.fail_on = fail_on
+
+    async def xadd(self, key, fields, options=None):
+        await super().xadd(key, fields, options)
+        if len(self.entries) == self.fail_on:
+            raise RequestError("stream unavailable")
+
+
+class _RecordingCalibrateHandler(DacCalibrateHandler):
+    """Calibrate handler whose settle sleeps land in the shared event log."""
+
+    def __init__(self, *args: object, events: list, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.events = events
+
+    async def _sleep(self, delay: float) -> None:
+        self.events.append(("sleep", delay))
+
+
+def _calibrate(
+    registry: DacDeviceRegistry,
+    tasks: FakeServiceTaskClient,
+    *,
+    client=None,
+) -> _RecordingCalibrateHandler:
+    """Build a calibrate handler wired to the recording doubles."""
+    return _handler(
+        _RecordingCalibrateHandler,
+        registry,
+        client_provider=lambda: client,
+        service_name="DacService",
+        tasks=tasks,
+        events=tasks.events if tasks.events is not None else [],
+    )
+
+
+def _plain_registry() -> DacDeviceRegistry:
+    return _registry(DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE", reference=5.0)}))
+
+
+def test_calibrate_declares_data_lane_and_task_name() -> None:
+    handler = _handler(
+        DacCalibrateHandler,
+        _registry(DacServiceSettings()),
+        client_provider=lambda: None,
+        service_name="DacService",
+    )
+    assert handler.supported_tasks == [DAC_CALIBRATE_TASK_NAME]
+    assert DacCalibrateHandler.control is False
+
+
+@pytest.mark.asyncio
+async def test_calibrate_sets_sleeps_reads_and_restores(fake_parts) -> None:
+    """Every code is written, settled, then measured; the found code returns last."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 77
+    events: list = []
+    channel.events = events
+    tasks = FakeServiceTaskClient([0.1, 2.5, 4.9], events=events)
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert (response.device_id, response.channel, response.code_before) == ("dac0", 0, 77)
+    assert response.restored is True
+    assert [kind for kind, _ in events] == [
+        "write",
+        "sleep",
+        "read",
+        "write",
+        "sleep",
+        "read",
+        "write",
+        "sleep",
+        "read",
+        "write",
+    ]
+    assert [value for kind, value in events if kind == "write"] == [0, 128, 255, 77]
+    assert [value for kind, value in events if kind == "sleep"] == [pytest.approx(0.005)] * 3
+    assert [event[1]["samples"] for event in events if event[0] == "read"] == [4, 4, 4]
+    assert channel.value == 77
+    [first, *_] = tasks.calls
+    assert (first[0], first[1]) == ("adc", "adc:read")
+    assert first[2] == _ADC_CALL
+    assert first[3] == pytest.approx(7.5)
+
+
+@pytest.mark.asyncio
+async def test_calibrate_returns_every_point_and_the_fit(fake_parts) -> None:
+    """The result carries the whole sweep and the same fit the math module computes."""
+    codes = [0, 64, 128, 255]
+    step_v, offset_v = 0.019238, 0.01978
+    tasks = FakeServiceTaskClient([step_v * code + offset_v for code in codes])
+
+    result = await _calibrate(_plain_registry(), tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=codes)), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert [point.code for point in response.points] == codes
+    assert [point.measured_v for point in response.points] == pytest.approx([step_v * code + offset_v for code in codes])
+    assert [point.nominal_v for point in response.points] == pytest.approx([5.0 * code / 4095 for code in codes])
+    assert response.fit == fit_affine(response.points)
+    assert response.fit is not None
+    assert response.fit.step_v == pytest.approx(step_v)
+    assert response.fit.n_points == 4
+
+
+@pytest.mark.asyncio
+async def test_calibrate_nominal_points_ignore_an_active_calibration(fake_parts) -> None:
+    """A fit on the swept channel must not contaminate the data that replaces it."""
+    registry = _registry(_calibrated_settings())
+    tasks = FakeServiceTaskClient([0.01, 0.5, 0.99])
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    for point in response.points:
+        assert point.nominal_v == pytest.approx(5.0 * point.code / 4095)
+    # The active model would report ~5.0 V at code 255; the nominal span is 5.0
+    # only at full scale, so the two differ everywhere below it.
+    assert response.points[1].nominal_v == pytest.approx(5.0 * 128 / 4095, abs=0.01)
+    assert response.points[1].nominal_v != pytest.approx(_ACTIVE_CALIBRATION.step_v * 128 + _ACTIVE_CALIBRATION.offset_v)
+
+
+@pytest.mark.asyncio
+async def test_calibrate_survives_a_stream_failure_and_still_restores(fake_parts) -> None:
+    """A lost chart point never fails a run that owns the channel."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 31
+    tasks = FakeServiceTaskClient([0.1, 2.5, 4.9])
+
+    result = await _calibrate(registry, tasks, client=_FailingStreamClient(fail_on=2)).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert response.restored is True
+    assert [point.code for point in response.points] == [0, 128, 255]
+    assert channel.value == 31
+
+
+@pytest.mark.asyncio
+async def test_calibrate_retries_one_adc_failure(fake_parts) -> None:
+    """One transient ``adc:read`` failure costs a retry, not the run."""
+    registry = _plain_registry()
+    events: list = []
+    _device(registry).channels[0].events = events
+    tasks = FakeServiceTaskClient([0.1, 4.9], failures=1, events=events)
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 255])), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert [point.measured_v for point in response.points] == pytest.approx([0.1, 4.9])
+    assert len(tasks.calls) == 3
+    assert events.count(("sleep", 0.25)) == 1
+
+
+@pytest.mark.asyncio
+async def test_calibrate_aborts_after_a_second_adc_failure(fake_parts) -> None:
+    """A point that fails twice aborts the run, which still restores the code."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 55
+    tasks = FakeServiceTaskClient([0.1, 4.9], failures=2)
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 255])), capabilities=_capabilities()
+    )
+
+    assert result.status == "error"
+    assert result.error_code == "DEVICE_IO_ERROR"
+    assert "adc input is not available" in str(result.error)
+    assert len(tasks.calls) == 2
+    assert channel.value == 55
+    assert not registry.is_calibrating("dac0", 0)
+
+
+@pytest.mark.asyncio
+async def test_calibrate_blocks_a_concurrent_write(fake_parts) -> None:
+    """A ``dac:write`` racing a sweep is refused retryable while it owns the channel."""
+    registry = _plain_registry()
+    registry.channel("dac0", 0).value = 99
+    tasks = FakeServiceTaskClient([0.1, 4.9], release=asyncio.Event())
+    sweep = asyncio.create_task(
+        _calibrate(registry, tasks).handle(
+            _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 255])), capabilities=_capabilities()
+        )
+    )
+    await tasks.entered.wait()
+
+    busy = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "code": 5})), capabilities=_capabilities()
+    )
+
+    assert (busy.status, busy.error_code, busy.retryable) == ("error", "CHANNEL_BUSY", True)
+    tasks.release.set()
+    assert _decode(await sweep, DacCalibrateResponse).restored is True
+    assert registry.channel("dac0", 0).value == 99
+    assert not registry.is_calibrating("dac0", 0)
+
+
+@pytest.mark.asyncio
+async def test_calibrate_progress_is_monotonic_and_ends_at_98(fake_parts) -> None:
+    """Progress covers the sweep's share of the bar and never runs backwards."""
+    capabilities, values = _recording_capabilities()
+
+    await _calibrate(_plain_registry(), FakeServiceTaskClient([0.1, 2.5, 4.9])).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=capabilities
+    )
+
+    assert values == [pytest.approx(34.0), pytest.approx(66.0), pytest.approx(98.0)]
+    assert all(value > 0 for value in values)
+    assert values == sorted(values)
+    assert values[-1] == pytest.approx(98.0)
+
+
+@pytest.mark.asyncio
+async def test_calibrate_stream_carries_the_exact_key_fields_and_maxlen(fake_parts) -> None:
+    """The live stream is the chart contract: key, field set, and an exact trim."""
+    registry = _plain_registry()
+    client = RecordingStreamClient()
+
+    await _calibrate(registry, FakeServiceTaskClient([0.019238, 2.1, 4.9]), client=client).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=_capabilities()
+    )
+
+    assert client.keys() == ["scietex:DacService:calibration:run-1"] * 3
+    for index, (_, fields, options) in enumerate(client.entries):
+        assert [name for name, _ in fields] == [b"seq", b"code", b"nominal_v", b"measured_v", b"ts"]
+        assert dict(fields)[b"seq"] == str(index).encode()
+        assert dict(fields)[b"code"] == str([0, 128, 255][index]).encode()
+        assert dict(fields)[b"nominal_v"] == f"{5.0 * [0, 128, 255][index] / 4095:.6f}".encode()
+        assert float(dict(fields)[b"measured_v"]) == pytest.approx([0.019238, 2.1, 4.9][index])
+        assert int(dict(fields)[b"ts"]) > 0
+        assert options.trim.exact is True
+        assert options.trim.threshold == 3 + 16
+
+
+@pytest.mark.asyncio
+async def test_calibrate_restores_through_a_rebuilt_channel(fake_parts) -> None:
+    """A config apply mid-sweep replaces the channel object; the restore follows it."""
+    registry = _plain_registry()
+    original = registry.get("dac0")
+    original.channels[0].value = 66
+    rebuilt = DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE", reference=3.3)})
+
+    def _rebuild_on_first_read(call: int) -> None:
+        if call == 1:
+            registry.rebuild(rebuilt)
+
+    tasks = FakeServiceTaskClient([0.1, 4.9], on_call=_rebuild_on_first_read)
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 255])), capabilities=_capabilities()
+    )
+
+    assert _decode(result, DacCalibrateResponse).restored is True
+    live = registry.get("dac0")
+    assert live is not original
+    assert live.channels[0].value == 66
+
+
+@pytest.mark.asyncio
+async def test_calibrate_rejects_a_code_above_the_part_max(fake_parts) -> None:
+    """A code outside the live part's range fails before the first write."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 42
+    tasks = FakeServiceTaskClient()
+
+    result = await _calibrate(registry, tasks).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 4096])), capabilities=_capabilities()
+    )
+
+    assert (result.status, result.error_code, result.retryable) == ("error", "INVALID_REQUEST", False)
+    assert tasks.calls == []
+    assert channel.value == 42
+    assert not registry.is_calibrating("dac0", 0)

@@ -1,5 +1,9 @@
 """Task handlers served by the DAC worker."""
 
+from .calibrate import (
+    DAC_CALIBRATE_TASK_NAME,
+    DacCalibrateHandler,
+)
 from .configure import (
     DAC_CONFIGURE_TASK_NAME,
     DacConfigureHandler,
@@ -34,11 +38,13 @@ from .write import (
 )
 
 __all__ = [
+    "DAC_CALIBRATE_TASK_NAME",
     "DAC_CONFIGURE_TASK_NAME",
     "DAC_LIST_TASK_NAME",
     "DAC_READ_TASK_NAME",
     "DAC_STATUS_TASK_NAME",
     "DAC_WRITE_TASK_NAME",
+    "DacCalibrateHandler",
     "DacChannelState",
     "DacConfigureHandler",
     "DacConfigureRequest",

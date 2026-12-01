@@ -6,7 +6,9 @@ worker connected to Valkey that owns one or more SPI DAC devices through
 parts: voltage converters, current-loop transmitters, and digital
 potentiometers). It opens the configured devices at startup, exposes writes,
 reads, and configuration as `dac:*` tasks, and publishes the last-written state
-as telemetry without touching the bus. A device that fails to open does not stop
+as telemetry without touching the bus. Calibration runs sweep a channel against
+an external ADC and fit an affine model that can be published back as channel
+configuration. A device that fails to open does not stop
 the worker: it is recorded, reported as unavailable, and the remaining devices
 keep working. Configuration can also be pushed at runtime through the
 framework's remote-config channel.

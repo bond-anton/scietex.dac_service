@@ -139,11 +139,35 @@ Each row is a `DacChannelSettings`:
 | `enabled` | bool | `true` | `false` drops the row from the plan while keeping the channel writable on demand |
 | `label` | string or null | `null` | Human-readable label carried in the plan |
 | `readback` | bool | `true` | Read the register when the part supports it; `false` always uses the write cache |
+| `calibration` | mapping or null | `null` | Active affine fit for this channel; see [Calibration](#calibration) |
 
 A row naming a duplicate or an output the part does not have is dropped with a
 warning instead of failing every tick, and a period outside 100 ms–1 h is
 clamped to that bound with a warning. Requirements come from the constructed
 part, so a two-channel part such as `MCP4251` accepts rows `0` and `1`.
+
+### Calibration
+
+A channel row may carry an optional `calibration` mapping that replaces the
+nominal span with a measured affine model:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `slope` | float | — (required) | `step_v / step_nominal`, informational only |
+| `step_v` | float | — (required) | Volts per code of the active model |
+| `offset_v` | float | — (required) | Output at code `0` |
+| `calibration_id` | string or null | `null` | Identifier of the run that produced the fit |
+
+`step_v` and `offset_v` are authoritative; `slope` is display metadata and is
+never used to convert. The model is absolute: it replaces the nominal span,
+the channel's `lower_bound` included, so `output(code) = step_v * code +
+offset_v` and an `output` write is inverted through it. A `step_v <= 0` is
+treated as "no calibration", so a corrupt model cannot brick a channel.
+
+The key is absent from every shipped configuration, so an existing `dac.yml`
+decodes unchanged. It is a nested optional struct, so a half-populated fit
+cannot be represented. The fit is normally produced by `dac:calibrate` and
+delivered by the API's configuration publisher, not written by hand.
 
 ### Choosing a transport
 

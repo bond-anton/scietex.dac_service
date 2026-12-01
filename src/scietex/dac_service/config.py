@@ -47,6 +47,25 @@ DAC_CONFIG_SUBDIR: str = "dac"
 DAC_CONFIG_FILE: str = "dac.yml"
 
 
+class DacCalibrationSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Active affine model for one channel: output(code) = step_v * code + offset_v.
+
+    The model is absolute — it replaces the nominal span, ``lower_bound``
+    included — so an ``output`` write is inverted through it and every
+    code-to-output conversion reports through it.
+
+    ``step_v`` and ``offset_v`` are authoritative. ``slope`` is informational:
+    ``step_v / step_nominal``, kept for display and drift checks. ``step_v``
+    must be positive; a non-positive value is treated as "no calibration" by
+    the worker so a corrupt model can never brick a channel.
+    """
+
+    slope: float
+    step_v: float
+    offset_v: float
+    calibration_id: str | None = None
+
+
 class DacChannelSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """One output channel of a device, keyed by its index in the part's geometry.
 
@@ -60,6 +79,11 @@ class DacChannelSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     back to the write cache on a write-only part. ``readback=False`` always uses
     the cache and never touches the bus, which is the escape hatch for parts
     where a register read disturbs the output.
+
+    ``calibration`` is the channel's active fit, or ``None`` when it runs on the
+    nominal span. It is a nested optional struct so "calibrated" is atomic: a
+    half-populated fit cannot be represented. The key is absent from every
+    shipped configuration, so an existing ``dac.yml`` decodes unchanged.
     """
 
     channel: int
@@ -67,6 +91,7 @@ class DacChannelSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     enabled: bool = True
     label: str | None = None
     readback: bool = True
+    calibration: DacCalibrationSettings | None = None
 
 
 class DacDeviceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -137,6 +162,31 @@ class DacServiceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True
 #: Concrete L0 base for the framework's layered merge. A field absent from every
 #: layer, or explicitly cleared with ``null``, resolves to the value here.
 DAC_SETTINGS_DEFAULTS: DacServiceSettings = DacServiceSettings()
+
+
+def strip_calibration(settings: DacServiceSettings) -> DacServiceSettings:
+    """Return a copy of ``settings`` with every channel's calibration cleared.
+
+    Calibration is pure metadata: it changes how a code maps onto an output,
+    never the hardware geometry. Two settings trees that differ only in their
+    calibration blocks are therefore equal once stripped, which is how the
+    registry tells a calibration apply (adopt the fit in place) from a change
+    that needs the devices closed and reopened.
+
+    Args:
+        settings: The settings to copy.
+
+    Returns:
+        A new settings tree; the input is left untouched.
+    """
+    devices = {
+        device_id: msgspec.structs.replace(
+            device,
+            channels=[msgspec.structs.replace(row, calibration=None) for row in device.channels],
+        )
+        for device_id, device in settings.devices.items()
+    }
+    return msgspec.structs.replace(settings, devices=devices)
 
 
 def read_dac_config(conf_dir: Path | None, *, create_default: bool = True) -> dict[str, object]:
