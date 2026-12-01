@@ -100,9 +100,12 @@ class DacCalibrateResponse(msgspec.Struct, frozen=True):
     """Result payload of a ``dac:calibrate`` task.
 
     ``code_before`` is the code the sweep found on the channel and restored
-    afterwards; ``restored`` is ``False`` when that restore failed. ``fit`` is
-    ``None`` when the points do not clear the two-distinct-code minimum or
-    describe a non-physical (non-increasing) transfer function.
+    afterwards; ``restored`` is ``False`` when that restore failed. ``stopped``
+    marks a run the operator stopped early: it is still a success and carries
+    the points collected up to the stop. ``fit`` is ``None`` when the points do
+    not clear the two-distinct-code minimum — which is exactly what a stop
+    after one point leaves — or describe a non-physical (non-increasing)
+    transfer function.
     """
 
     device_id: str
@@ -111,6 +114,7 @@ class DacCalibrateResponse(msgspec.Struct, frozen=True):
     restored: bool
     points: list[CalibrationPoint]
     fit: CalibrationFit | None
+    stopped: bool = False
 
 
 def step_nominal(channel: DACChannel) -> float:

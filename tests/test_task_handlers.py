@@ -9,7 +9,7 @@ import pytest
 from conftest import RecordingStreamClient
 from glide import RequestError
 
-from scietex.dac_service.calibration import DacCalibrateResponse, fit_affine
+from scietex.dac_service.calibration import DacCalibrateRequest, DacCalibrateResponse, fit_affine
 from scietex.dac_service.config import (
     DacCalibrationSettings,
     DacChannelSettings,
@@ -869,6 +869,11 @@ def _recording_capabilities() -> tuple[TaskCapabilities, list[float]]:
     return TaskCapabilities(task_id=uuid4(), _write_progress=_record), values
 
 
+def _calibrate_request(**overrides: object) -> DacCalibrateRequest:
+    """The request a sweep's payload decodes to."""
+    return msgspec.convert(_calibrate_payload(**overrides), DacCalibrateRequest)
+
+
 class FakeServiceTaskClient:
     """``ServiceTaskClient`` double: records calls and answers from a volt script.
 
@@ -927,6 +932,34 @@ class _FailingStreamClient(RecordingStreamClient):
         await super().xadd(key, fields, options)
         if len(self.entries) == self.fail_on:
             raise RequestError("stream unavailable")
+
+
+class _StoppingClient(RecordingStreamClient):
+    """Stream client whose stop key appears once ``stop_after`` points are in.
+
+    The sweep reads the flag at the head of an iteration, before that point is
+    published, so ``stop_after=1`` stops it before the second code is written.
+    """
+
+    def __init__(self, stop_after: int) -> None:
+        super().__init__()
+        self.stop_after = stop_after
+        self.read_keys: list[str] = []
+
+    async def get(self, key):
+        self.read_keys.append(key)
+        return b"1" if len(self.entries) >= self.stop_after else None
+
+
+class _BrokenStopClient(RecordingStreamClient):
+    """Stream client whose stop-key read fails like a lost Valkey link."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def get(self, key):
+        raise self.error
 
 
 class _RecordingCalibrateHandler(DacCalibrateHandler):
@@ -988,6 +1021,7 @@ async def test_calibrate_sets_sleeps_reads_and_restores(fake_parts) -> None:
 
     response = _decode(result, DacCalibrateResponse)
     assert (response.device_id, response.channel, response.code_before) == ("dac0", 0, 77)
+    assert response.stopped is False
     assert response.restored is True
     assert [kind for kind, _ in events] == [
         "write",
@@ -1166,6 +1200,76 @@ async def test_calibrate_stream_carries_the_exact_key_fields_and_maxlen(fake_par
         assert int(dict(fields)[b"ts"]) > 0
         assert options.trim.exact is True
         assert options.trim.threshold == 3 + 16
+
+
+@pytest.mark.asyncio
+async def test_calibrate_stops_before_the_second_point_and_keeps_the_first(fake_parts, caplog) -> None:
+    """A stop key read at the loop head ends the sweep without losing a point."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 77
+    client = _StoppingClient(stop_after=1)
+    tasks = FakeServiceTaskClient([0.1, 2.5, 4.9])
+
+    with caplog.at_level(logging.INFO):
+        result = await _calibrate(registry, tasks, client=client).handle(
+            _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload()), capabilities=_capabilities()
+        )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert response.stopped is True
+    assert [point.code for point in response.points] == [0]
+    assert response.restored is True
+    assert channel.value == 77
+    assert len(tasks.calls) == 1
+    assert client.read_keys == ["scietex:DacService:calibration:run-1:stop"] * 2
+    assert "run-1 stopped after 1 of 3 points" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_calibrate_stopped_after_one_point_has_no_fit(fake_parts) -> None:
+    """A single point cannot define an affine model, and the run still succeeds."""
+    registry = _plain_registry()
+    channel = _device(registry).channels[0]
+    channel.value = 12
+
+    result = await _calibrate(registry, FakeServiceTaskClient([0.1]), client=_StoppingClient(stop_after=1)).handle(
+        _task(DAC_CALIBRATE_TASK_NAME, _calibrate_payload(codes=[0, 255])), capabilities=_capabilities()
+    )
+
+    response = _decode(result, DacCalibrateResponse)
+    assert response.stopped is True
+    assert [point.code for point in response.points] == [0]
+    assert response.fit is None
+    assert channel.value == 12
+
+
+@pytest.mark.asyncio
+async def test_stop_request_is_false_without_a_client(fake_parts) -> None:
+    """No Valkey link means no stop channel: the sweep keeps going."""
+    handler = _handler(DacCalibrateHandler, _plain_registry(), client_provider=lambda: None, service_name="DacService")
+
+    assert await handler._stop_requested(_calibrate_request()) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RequestError("valkey is gone"), RuntimeError("driver bug")],
+    ids=["glide", "unexpected"],
+)
+async def test_stop_request_failure_is_not_a_stop(fake_parts, caplog, error) -> None:
+    """A broken stop-key read logs a warning and lets the sweep finish."""
+    handler = _handler(
+        DacCalibrateHandler,
+        _plain_registry(),
+        client_provider=lambda: _BrokenStopClient(error),
+        service_name="DacService",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert await handler._stop_requested(_calibrate_request()) is False
+    assert "stop key" in caplog.text
 
 
 @pytest.mark.asyncio

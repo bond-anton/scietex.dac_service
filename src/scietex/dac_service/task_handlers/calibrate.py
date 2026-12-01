@@ -60,6 +60,11 @@ ADC_READ_TASK_NAME = "adc:read"
 #: builds the same key, so nothing type-checks across that boundary.
 CALIBRATION_STREAM_TEMPLATE: str = "scietex:{service}:calibration:{run_id}"
 
+#: Cooperative stop flag, one segment past the run's stream. The API writes it
+#: when the operator stops a run; the sweep reads it between points. It is never
+#: deleted — the per-run segment and the writer's TTL make a stale key harmless.
+CALIBRATION_STOP_TEMPLATE: str = "scietex:{service}:calibration:{run_id}:stop"
+
 #: One retry per point after this delay; a second failure aborts the run.
 RETRY_DELAY_S: float = 0.25
 
@@ -151,8 +156,14 @@ class DacCalibrateHandler(TaskHandler):
             step_nominal(channel)
             code_before = channel.value
             points: list[CalibrationPoint] = []
+            stopped = False
             try:
                 for index, code in enumerate(request.codes):
+                    # Between points the channel is free for a moment, so a stop
+                    # costs at most the point in flight, never the collected ones.
+                    if await self._stop_requested(request):
+                        stopped = True
+                        break
                     channel.value = code
                     self._record(request, channel, code)
                     await self._sleep(request.settle_ms / 1000)
@@ -167,6 +178,13 @@ class DacCalibrateHandler(TaskHandler):
                     await capabilities.report_progress(2 + 96 * (index + 1) / len(request.codes))
             finally:
                 restored = self._restore(request, code_before)
+        if stopped:
+            _LOG.info(
+                "Calibration %s stopped after %d of %d points",
+                request.run_id,
+                len(points),
+                len(request.codes),
+            )
         return DacCalibrateResponse(
             device_id=request.device_id,
             channel=request.channel,
@@ -174,6 +192,7 @@ class DacCalibrateHandler(TaskHandler):
             restored=restored,
             points=points,
             fit=fit_affine(points),
+            stopped=stopped,
         )
 
     @staticmethod
@@ -253,6 +272,28 @@ class DacCalibrateHandler(TaskHandler):
                 f"ADC {request.adc_service}/{request.adc_device}[{request.adc_channel}] has no reference voltage"
             )
         return result.voltage
+
+    async def _stop_requested(self, request: DacCalibrateRequest) -> bool:
+        """Whether the API asked this run to stop.
+
+        A broken Valkey link reads as "not stopped": the points already collected
+        are worth more than the operator's request, and the sweep must never be
+        aborted by the very channel it reports through.
+        """
+        client = self._client_provider()
+        if client is None:
+            return False
+        key = CALIBRATION_STOP_TEMPLATE.format(service=self._service_name, run_id=request.run_id)
+        try:
+            value = await client.get(key)
+        except (GlideConnectionError, RequestError, GlideTimeoutError) as exc:
+            _LOG.warning("Failed to read the stop key of calibration %s: %s", request.run_id, exc)
+            return False
+        except Exception:
+            # An unknown client failure is still not a reason to lose the run.
+            _LOG.warning("Failed to read the stop key of calibration %s", request.run_id, exc_info=True)
+            return False
+        return value is not None
 
     async def _publish_point(self, request: DacCalibrateRequest, index: int, point: CalibrationPoint) -> None:
         """Append one point to the run's live stream.
