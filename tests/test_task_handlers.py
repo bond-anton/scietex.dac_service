@@ -192,7 +192,12 @@ async def test_list_reports_open_failure(fake_parts) -> None:
 
 @pytest.mark.asyncio
 async def test_list_filters_by_device_id(fake_parts) -> None:
-    settings = DacServiceSettings(devices={"a": DacDeviceSettings(type="FAKE"), "b": DacDeviceSettings(type="FAKE")})
+    settings = DacServiceSettings(
+        devices={
+            "a": DacDeviceSettings(type="FAKE", device=0),
+            "b": DacDeviceSettings(type="FAKE", device=1),
+        }
+    )
     result = await _handler(DacListHandler, _registry(settings)).handle(
         _task(DAC_LIST_TASK_NAME, _json({"device_id": "b"})), capabilities=_capabilities()
     )
@@ -204,9 +209,9 @@ async def test_list_filters_by_device_id(fake_parts) -> None:
 async def test_list_unfiltered_reports_every_device_sorted(fake_parts) -> None:
     settings = DacServiceSettings(
         devices={
-            "b": DacDeviceSettings(type="FAKE"),
-            "a": DacDeviceSettings(type="FAKE"),
-            "broken": DacDeviceSettings(type="BROKEN"),
+            "b": DacDeviceSettings(type="FAKE", device=0),
+            "a": DacDeviceSettings(type="FAKE", device=1),
+            "broken": DacDeviceSettings(type="BROKEN", device=2),
         }
     )
     result = await _handler(DacListHandler, _registry(settings)).handle(
@@ -788,7 +793,12 @@ async def test_status_of_a_plain_part_reports_geometry_without_registers(fake_pa
 
 @pytest.mark.asyncio
 async def test_status_filters_last_written_to_the_requested_device(fake_parts) -> None:
-    settings = DacServiceSettings(devices={"a": DacDeviceSettings(type="FAKE"), "b": DacDeviceSettings(type="FAKE")})
+    settings = DacServiceSettings(
+        devices={
+            "a": DacDeviceSettings(type="FAKE", device=0),
+            "b": DacDeviceSettings(type="FAKE", device=1),
+        }
+    )
     registry = _registry(settings)
     registry.record_write("a", 0, 1, 0.1)
     registry.record_write("b", 1, 2, 0.2)

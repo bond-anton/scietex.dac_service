@@ -1,12 +1,18 @@
 """Tests for the DAC device builder and registry."""
 
 import inspect
+import logging
 from dataclasses import replace
 
 import pytest
 
 from scietex.dac_service import devices
-from scietex.dac_service.config import DacChannelSettings, DacDeviceSettings, DacServiceSettings
+from scietex.dac_service.config import (
+    DacCalibrationSettings,
+    DacChannelSettings,
+    DacDeviceSettings,
+    DacServiceSettings,
+)
 from scietex.dac_service.devices import (
     DAC_PARTS,
     MAX_INTERVAL_MS,
@@ -22,6 +28,8 @@ from scietex.dac_service.devices import (
     UnknownDeviceType,
     UnknownParameter,
     build_dac,
+    bus_address,
+    duplicate_addresses,
     poll_plan,
     read_cached_channel,
     read_channel,
@@ -181,8 +189,8 @@ def test_registry_records_bad_device_and_keeps_others(registry: DacDeviceRegistr
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "bad": DacDeviceSettings(type="MCP4725"),
-                "good": DacDeviceSettings(type="FAKE"),
+                "bad": DacDeviceSettings(type="MCP4725", device=1),
+                "good": DacDeviceSettings(type="FAKE", device=0),
             }
         )
     )
@@ -209,7 +217,14 @@ def test_registry_records_open_failure(registry: DacDeviceRegistry, fake_parts: 
 
 def test_close_closes_all_and_is_idempotent(registry: DacDeviceRegistry, fake_parts: None) -> None:
     """close() closes every device, clears the set, and tolerates a second call."""
-    registry.rebuild(DacServiceSettings(devices={"a": DacDeviceSettings(type="FAKE"), "b": DacDeviceSettings(type="FAKE")}))
+    registry.rebuild(
+        DacServiceSettings(
+            devices={
+                "a": DacDeviceSettings(type="FAKE", device=0),
+                "b": DacDeviceSettings(type="FAKE", device=1),
+            }
+        )
+    )
     first = registry.get("a")
     second = registry.get("b")
 
@@ -222,6 +237,136 @@ def test_close_closes_all_and_is_idempotent(registry: DacDeviceRegistry, fake_pa
     with pytest.raises(DeviceUnavailable):
         registry.get("a")
     registry.close()
+
+
+def test_bus_address_defaults_to_bus_zero_and_chip_select_zero() -> None:
+    """An entry with no address fields addresses SPI bus 0, chip select 0."""
+    assert bus_address(DacDeviceSettings(type="FAKE")) == "spi:0:0"
+
+
+def test_bus_address_uses_device_as_chip_select_when_select_pin_is_unset() -> None:
+    """The legacy ``device`` field is the chip select when ``select_pin`` is absent."""
+    assert bus_address(DacDeviceSettings(type="FAKE", port=None, device=1)) == "spi:0:1"
+
+
+def test_bus_address_treats_bus_zero_and_pin_zero_as_addresses() -> None:
+    """Pin zero and bus zero are real values, not "unset"."""
+    assert bus_address(DacDeviceSettings(type="FAKE", port=0, select_pin=0)) == "spi:0:0"
+    assert bus_address(DacDeviceSettings(type="FAKE", port=1, select_pin=0)) == "spi:1:0"
+
+
+def test_bus_address_prefers_select_pin_over_device() -> None:
+    """``select_pin`` wins when both address fields are set."""
+    assert bus_address(DacDeviceSettings(type="FAKE", port=2, device=5, select_pin=7)) == "spi:2:7"
+
+
+def test_duplicate_addresses_returns_only_colliding_groups_sorted() -> None:
+    """One address claimed twice is reported; a distinct address is not."""
+    settings = DacServiceSettings(
+        devices={
+            "b": DacDeviceSettings(type="FAKE", device=1),
+            "a": DacDeviceSettings(type="FAKE", device=1),
+            "c": DacDeviceSettings(type="FAKE", select_pin=2),
+        }
+    )
+
+    assert duplicate_addresses(settings) == {"spi:0:1": ["a", "b"]}
+
+
+def test_duplicate_bus_address_opens_neither_device(
+    registry: DacDeviceRegistry,
+    fake_parts: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two ids on one chip select are both errors and no driver is built."""
+    builds: list[str] = []
+    original = devices.build_dac
+
+    def recording_build(device_id: str, cfg: DacDeviceSettings) -> hal.DAC:
+        builds.append(device_id)
+        return original(device_id, cfg)
+
+    monkeypatch.setattr(devices, "build_dac", recording_build)
+    with caplog.at_level(logging.ERROR):
+        registry.rebuild(
+            DacServiceSettings(
+                devices={
+                    "a": DacDeviceSettings(type="FAKE", device=1),
+                    "b": DacDeviceSettings(type="FAKE", device=1),
+                }
+            )
+        )
+
+    expected = "bus address spi:0:1 is claimed by a, b; none of them will be opened"
+    assert registry.ids() == ["a", "b"]
+    assert set(registry.errors) == {"a", "b"}
+    assert set(registry.errors.values()) == {expected}
+    assert registry.channel_count("a") is None
+    assert registry.channel_count("b") is None
+    with pytest.raises(DeviceUnavailable):
+        registry.get("a")
+    assert builds == []
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert expected in errors[0].getMessage()
+
+
+def test_strip_calibration_no_op_cannot_bypass_duplicate_refusal(
+    registry: DacDeviceRegistry,
+    fake_parts: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A calibration-only apply still re-checks the addresses before its no-op path."""
+    calibration = DacCalibrationSettings(slope=1.0, step_v=0.001, offset_v=0.5)
+
+    def settings(calibration: DacCalibrationSettings | None) -> DacServiceSettings:
+        return DacServiceSettings(
+            devices={
+                "a": DacDeviceSettings(
+                    type="FAKE",
+                    device=1,
+                    channels=[DacChannelSettings(channel=0, calibration=calibration)],
+                ),
+                "b": DacDeviceSettings(type="FAKE", device=1),
+                "c": DacDeviceSettings(type="FAKE", device=2),
+            }
+        )
+
+    registry.rebuild(settings(None))
+    survivor = registry.get("c")
+    assert set(registry.errors) == {"a", "b"}
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        registry.rebuild(settings(calibration))
+
+    # The trees are equal once calibration is stripped, so only the duplicate
+    # check sitting ahead of that no-op keeps the refused group refused.
+    assert registry.generation == 2
+    assert set(registry.errors) == {"a", "b"}
+    assert registry.channel_count("a") is None
+    assert registry.channel_count("b") is None
+    assert registry.get("c") is not None
+    assert survivor.closed is True
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+
+
+def test_distinct_select_pins_on_one_bus_both_open(registry: DacDeviceRegistry, fake_parts: None) -> None:
+    """Chip selects are distinct addresses; pin 0 and pin 1 do not collide."""
+    registry.rebuild(
+        DacServiceSettings(
+            devices={
+                "a": DacDeviceSettings(type="FAKE", port=0, select_pin=0),
+                "b": DacDeviceSettings(type="FAKE", port=0, select_pin=1),
+            }
+        )
+    )
+
+    assert registry.errors == {}
+    assert registry.channel_count("a") is not None
+    assert registry.channel_count("b") is not None
 
 
 def test_get_unknown_id_raises_device_not_found(registry: DacDeviceRegistry) -> None:
@@ -302,11 +447,16 @@ def test_identical_settings_skip_rebuild(
 def test_errors_cleared_on_successful_rebuild(registry: DacDeviceRegistry, fake_parts: None) -> None:
     """A rebuild that no longer contains a failing device drops its error."""
     registry.rebuild(
-        DacServiceSettings(devices={"bad": DacDeviceSettings(type="MCP4725"), "good": DacDeviceSettings(type="FAKE")})
+        DacServiceSettings(
+            devices={
+                "bad": DacDeviceSettings(type="MCP4725", device=1),
+                "good": DacDeviceSettings(type="FAKE", device=0),
+            }
+        )
     )
     assert "bad" in registry.errors
 
-    registry.rebuild(DacServiceSettings(devices={"good": DacDeviceSettings(type="FAKE")}))
+    registry.rebuild(DacServiceSettings(devices={"good": DacDeviceSettings(type="FAKE", device=0)}))
 
     assert registry.errors == {}
     assert registry.ids() == ["good"]
@@ -335,7 +485,14 @@ def test_empty_registry_state(registry: DacDeviceRegistry) -> None:
 
 def test_record_write_caches_the_latest_state_in_index_order(registry: DacDeviceRegistry, fake_parts: None) -> None:
     """The cache keeps the last write per channel and orders devices and channels."""
-    registry.rebuild(DacServiceSettings(devices={"b": DacDeviceSettings(type="FAKE"), "a": DacDeviceSettings(type="FAKE")}))
+    registry.rebuild(
+        DacServiceSettings(
+            devices={
+                "b": DacDeviceSettings(type="FAKE", device=1),
+                "a": DacDeviceSettings(type="FAKE", device=0),
+            }
+        )
+    )
 
     registry.record_write("b", 1, 11, None)
     registry.record_write("a", 0, 5, 0.5)
@@ -384,9 +541,9 @@ def test_rebuild_drops_the_cache_of_a_retyped_or_removed_device(registry: DacDev
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "kept": DacDeviceSettings(type="FAKE"),
-                "retyped": DacDeviceSettings(type="FAKE"),
-                "removed": DacDeviceSettings(type="FAKE"),
+                "kept": DacDeviceSettings(type="FAKE", device=0),
+                "retyped": DacDeviceSettings(type="FAKE", device=1),
+                "removed": DacDeviceSettings(type="FAKE", device=2),
             }
         )
     )
@@ -397,8 +554,8 @@ def test_rebuild_drops_the_cache_of_a_retyped_or_removed_device(registry: DacDev
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "kept": DacDeviceSettings(type="FAKE", reference=3.3),
-                "retyped": DacDeviceSettings(type="WRITEONLY"),
+                "kept": DacDeviceSettings(type="FAKE", device=0, reference=3.3),
+                "retyped": DacDeviceSettings(type="WRITEONLY", device=1),
             }
         )
     )
@@ -420,8 +577,8 @@ def test_poll_targets_honours_poll_false(registry: DacDeviceRegistry, fake_parts
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "polled": DacDeviceSettings(type="FAKE"),
-                "manual": DacDeviceSettings(type="FAKE", poll=False),
+                "polled": DacDeviceSettings(type="FAKE", device=0),
+                "manual": DacDeviceSettings(type="FAKE", device=1, poll=False),
             }
         )
     )
@@ -434,8 +591,8 @@ def test_poll_targets_skips_a_device_that_did_not_open(registry: DacDeviceRegist
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "polled": DacDeviceSettings(type="FAKE"),
-                "broken": DacDeviceSettings(type="BROKEN"),
+                "polled": DacDeviceSettings(type="FAKE", device=0),
+                "broken": DacDeviceSettings(type="BROKEN", device=1),
             }
         )
     )
@@ -511,8 +668,8 @@ def test_poll_plan_skips_poll_false_and_disabled_service(registry: DacDeviceRegi
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "polled": DacDeviceSettings(type="FAKE", channels=[DacChannelSettings(channel=0)]),
-                "manual": DacDeviceSettings(type="FAKE", poll=False, channels=[DacChannelSettings(channel=0)]),
+                "polled": DacDeviceSettings(type="FAKE", device=0, channels=[DacChannelSettings(channel=0)]),
+                "manual": DacDeviceSettings(type="FAKE", device=1, poll=False, channels=[DacChannelSettings(channel=0)]),
             }
         )
     )
@@ -522,8 +679,8 @@ def test_poll_plan_skips_poll_false_and_disabled_service(registry: DacDeviceRegi
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "polled": DacDeviceSettings(type="FAKE", channels=[DacChannelSettings(channel=0)]),
-                "manual": DacDeviceSettings(type="FAKE", poll=False, channels=[DacChannelSettings(channel=0)]),
+                "polled": DacDeviceSettings(type="FAKE", device=0, channels=[DacChannelSettings(channel=0)]),
+                "manual": DacDeviceSettings(type="FAKE", device=1, poll=False, channels=[DacChannelSettings(channel=0)]),
             },
             poll_enabled=False,
         )
@@ -590,7 +747,7 @@ async def test_read_channel_surfaces_the_taxonomy(registry: DacDeviceRegistry, f
     registry.rebuild(
         DacServiceSettings(
             devices={
-                "dac0": DacDeviceSettings(type="FAKE"),
+                "dac0": DacDeviceSettings(type="FAKE", device=1),
                 "wo": DacDeviceSettings(type="WRITEONLY"),
             }
         )

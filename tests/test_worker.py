@@ -126,14 +126,14 @@ def test_apply_hook_stores_without_rebuild_before_startup(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_apply_hook_rebuilds_and_logs_after_startup(tmp_path, fake_parts, fake_bootstrap, skip_valkey, caplog) -> None:
     """A config delivery after startup rebuilds the live registry and logs failures."""
-    fake_bootstrap({"devices": {"a": {"type": "FAKE"}}})
+    fake_bootstrap({"devices": {"a": {"type": "FAKE", "device": 1}}})
     worker = _make_worker(tmp_path)
     assert await worker.initialize() is True
     assert worker.devices.generation == 1
 
     applied = DacServiceSettings(
         devices={
-            "a": DacDeviceSettings(type="FAKE"),
+            "a": DacDeviceSettings(type="FAKE", device=1),
             "broken": DacDeviceSettings(type="BROKEN"),
         }
     )

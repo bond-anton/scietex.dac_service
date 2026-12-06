@@ -95,8 +95,8 @@ async def test_build_telemetry_reports_channels_and_states(fake_parts) -> None:
     """A polled device reports its state, type, and per-channel snapshots."""
     settings = DacServiceSettings(
         devices={
-            "dac1": DacDeviceSettings(type="FAKE", poll=False),
-            "dac0": DacDeviceSettings(type="FAKE", reference=10.24),
+            "dac1": DacDeviceSettings(type="FAKE", device=1, poll=False),
+            "dac0": DacDeviceSettings(type="FAKE", device=0, reference=10.24),
         }
     )
     registry = _registry(settings)
