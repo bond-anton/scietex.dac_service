@@ -150,13 +150,21 @@ class DacServiceSettings(msgspec.Struct, frozen=True, forbid_unknown_fields=True
 
     ``failure_threshold`` is the number of consecutive failed reads before a
     device is reported as ``error`` in telemetry. ``stream_maxlen`` caps the
-    entries retained per readings stream.
+    entries retained per readings stream, ``stream_ttl_s`` the stream's lifetime
+    in seconds — refreshed on every append, so the key disappears this long
+    after the last sample instead of outliving its configuration generation.
     """
 
     devices: dict[str, DacDeviceSettings] = msgspec.field(default_factory=dict)
     poll_enabled: bool = True
     failure_threshold: int = 3
     stream_maxlen: int = 10000
+    stream_ttl_s: int = 7200
+
+    def __post_init__(self) -> None:
+        # An unlimited stream is the defect this bounds: no zero escape hatch.
+        if self.stream_ttl_s <= 0:
+            raise msgspec.ValidationError(f"stream_ttl_s must be a positive integer, got {self.stream_ttl_s!r}")
 
 
 #: Concrete L0 base for the framework's layered merge. A field absent from every

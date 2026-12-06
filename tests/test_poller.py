@@ -4,7 +4,8 @@ import asyncio
 import logging
 
 import pytest
-from conftest import FakeDAC, FakeDacChannel, RecordingStreamClient
+from conftest import FailingStreamClient, FakeDAC, FakeDacChannel, RecordingStreamClient
+from glide import RequestError
 
 from scietex.dac_service.config import DacChannelSettings, DacDeviceSettings, DacServiceSettings
 from scietex.dac_service.devices import DacDeviceRegistry, poll_plan
@@ -67,7 +68,11 @@ def _settings(*channels: DacChannelSettings, **service) -> DacServiceSettings:
     )
 
 
-def _poller(settings: DacServiceSettings, client: RecordingStreamClient) -> tuple[DacPoller, DacDeviceRegistry]:
+def _poller(
+    settings: DacServiceSettings,
+    client: RecordingStreamClient,
+    clock: FakeClock | None = None,
+) -> tuple[DacPoller, DacDeviceRegistry]:
     registry = DacDeviceRegistry(logging.getLogger("test.dac_service.poller"))
     registry.rebuild(settings)
     poller = DacPoller(
@@ -76,7 +81,7 @@ def _poller(settings: DacServiceSettings, client: RecordingStreamClient) -> tupl
         service_name="DacService",
         instance_id="inst-1",
         client_provider=lambda: client,
-        clock=FakeClock(),
+        clock=clock if clock is not None else FakeClock(),
     )
     poller.configure(settings)
     return poller, registry
@@ -159,13 +164,73 @@ async def test_per_channel_cadence_publishes_to_each_stream(fake_parts) -> None:
     assert client.count("scietex:DacService:inst-1:dac:dac0:0:readings") == 10
     assert client.count("scietex:DacService:inst-1:dac:dac0:1:readings") == 4
     assert sleeps == pytest.approx([0.1] * 10)
-    key, fields, options = client.entries[0]
+    key, fields, _ = client.entries[0]
     assert key == "scietex:DacService:inst-1:dac:dac0:0:readings"
     assert fields[0][0] == b"ts"
     assert fields[1] == (b"value", b"11.0")
     assert fields[2] == (b"code", b"11")
     assert fields[3][0] == b"output"
-    assert options is not None
+    assert client.xadd_args[0][1:5] == ["MAXLEN", "~", "10000", "*"]
+
+
+@pytest.mark.asyncio
+async def test_publish_sets_a_ttl_and_refreshes_it_on_every_write(fake_parts) -> None:
+    """The expiry bounds the key's age; a live stream's countdown keeps resetting."""
+    clock = FakeClock()
+    client = RecordingStreamClient(clock)
+    settings = _settings(DacChannelSettings(channel=0), stream_ttl_s=3600)
+    poller, registry = _poller(settings, client, clock)
+    registry.get("dac0").channels[0].value = 7
+    key = "scietex:DacService:inst-1:dac:dac0:0:readings"
+
+    assert await poller._read_and_publish("dac0", 0) is True
+    assert 0 < client.ttl(key) <= 3600
+
+    # No write for 1000 s leaves the same key closer to expiry...
+    clock.advance_ms(1000)
+    assert 0 < client.ttl(key) < 3600
+
+    # ...and the next append resets the full lifetime.
+    assert await poller._read_and_publish("dac0", 0) is True
+    assert client.ttl(key) == 3600
+    assert client.expirations == [(key, 3600), (key, 3600)]
+
+
+@pytest.mark.asyncio
+async def test_publish_still_trims_to_stream_maxlen(fake_parts) -> None:
+    """The length bound rides along unchanged next to the expiry."""
+    client = RecordingStreamClient()
+    settings = _settings(DacChannelSettings(channel=0), stream_maxlen=500)
+    poller, _ = _poller(settings, client)
+
+    assert await poller._read_and_publish("dac0", 0) is True
+
+    assert client.xadd_args[0][1:5] == ["MAXLEN", "~", "500", "*"]
+
+
+@pytest.mark.asyncio
+async def test_failed_publish_is_reported_and_not_a_read_failure(fake_parts) -> None:
+    """A dead batch stays a transport warning: the loop keeps polling."""
+    settings = _settings(DacChannelSettings(channel=0))
+    registry = DacDeviceRegistry(logging.getLogger("test.dac_service.poller"))
+    registry.rebuild(settings)
+    reported: list[BaseException] = []
+    poller = DacPoller(
+        registry,
+        logging.getLogger("test.dac_service.poller.publish"),
+        service_name="DacService",
+        instance_id="inst-1",
+        client_provider=lambda: FailingStreamClient(RequestError("batch refused")),
+        report_failure=reported.append,
+    )
+    poller.configure(settings)
+    registry.get("dac0").channels[0].value = 3
+
+    assert await poller._read_and_publish("dac0", 0) is True
+
+    assert len(reported) == 1
+    assert isinstance(reported[0], RequestError)
+    assert poller.states["dac0"].state == "ok"
 
 
 @pytest.mark.asyncio

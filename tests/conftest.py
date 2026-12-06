@@ -1,8 +1,10 @@
 """Test doubles for the SPI DAC HAL plus shared registry fixtures."""
 
 import logging
+from collections.abc import Callable
 
 import pytest
+from glide_shared.protobuf.command_request_pb2 import RequestType
 
 from scietex.dac_service import devices
 from scietex.dac_service.devices import DacDeviceRegistry, PartSpec
@@ -314,19 +316,64 @@ class StubbornCloseDAC(FakeDAC):
 
 
 class RecordingStreamClient:
-    """Valkey client double that records every ``xadd``."""
+    """Valkey client double that records appends, expiries, and their options.
 
-    def __init__(self) -> None:
+    Two write paths reach it: the calibration handler calls ``xadd`` directly,
+    and the poll loop sends one non-atomic batch through ``exec``. Both record
+    into ``entries`` as ``(key, fields, options)``; a batched append has no
+    options object, so its raw command args are kept in ``xadd_args``.
+    """
+
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+        self._clock = clock or (lambda: 0.0)
         self.entries: list[tuple[str, list[tuple[bytes, bytes]], object]] = []
+        self.xadd_args: list[list[object]] = []
+        self.expirations: list[tuple[str, int]] = []
+        self._expires_at: dict[str, float] = {}
 
     async def xadd(self, key, fields, options=None):
         self.entries.append((key, fields, options))
+
+    async def exec(self, batch, raise_on_error: bool = True):
+        results: list[object] = []
+        for request_type, args in batch.commands:
+            if request_type == RequestType.XAdd:
+                key = str(args[0])
+                fields_args = args[args.index("*") + 1 :]
+                fields = [(fields_args[index], fields_args[index + 1]) for index in range(0, len(fields_args), 2)]
+                self.entries.append((key, fields, None))
+                self.xadd_args.append(list(args))
+                results.append(b"1-0")
+            elif request_type == RequestType.Expire:
+                key, seconds = str(args[0]), int(args[1])
+                self.expirations.append((key, seconds))
+                self._expires_at[key] = self._clock() + seconds
+                results.append(1)
+            else:
+                raise AssertionError(f"unexpected batch command {request_type!r}")
+        return results
 
     def keys(self) -> list[str]:
         return [key for key, _, _ in self.entries]
 
     def count(self, key: str) -> int:
         return sum(1 for entry_key in self.keys() if entry_key == key)
+
+    def ttl(self, key: str) -> int:
+        expires_at = self._expires_at.get(key)
+        if expires_at is None:
+            return -2
+        return max(0, round(expires_at - self._clock()))
+
+
+class FailingStreamClient:
+    """Client double whose batch always fails, as a dead transport would."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def exec(self, batch, raise_on_error: bool = True):
+        raise self.exc
 
 
 @pytest.fixture
