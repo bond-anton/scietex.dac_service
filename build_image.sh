@@ -39,6 +39,10 @@ main() {
     local temp_manifest="${image}:build-temp"
     local push_latest=false
     local extras="spi"
+    # Overridable so an arm64 build host produces native arm64 only: pulling the
+    # amd64 half there would need qemu emulation. amd64 is built on the amd64
+    # workstation.
+    local platforms="${PLATFORMS:-linux/amd64,linux/arm64}"
 
     # Parse command line arguments
     while [[ $# -gt 0 ]]; do
@@ -68,7 +72,7 @@ main() {
     # Build the multi-architecture image. VERSION selects the published wheel to
     # install, so the image matches the PyPI artifact for this version. EXTRAS
     # selects the DAC backend, defaulting to the SPI one.
-    if ! podman build --platform linux/amd64,linux/arm64 \
+    if ! podman build --platform "${platforms}" \
         --build-arg "VERSION=${version}" \
         --build-arg "EXTRAS=${extras}" \
         --manifest "${temp_manifest}" .; then
