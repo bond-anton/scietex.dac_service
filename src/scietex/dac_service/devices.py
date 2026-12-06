@@ -630,6 +630,31 @@ def _code_for_output(channel: hal.DACChannel, value: float, calibration: DacCali
     return min(max(round((value - calibration.offset_v) / calibration.step_v), 0), channel.max_code)
 
 
+def _requested_code_for_output(
+    channel: hal.DACChannel,
+    value: float,
+    calibration: DacCalibrationSettings | None,
+) -> int | None:
+    """Return the code ``value`` asks for before the write clamps it.
+
+    The unclamped inverse of `_output_for_code`, so the write handler can
+    compare it with the realized code and report whether a range clamp moved
+    it. Rounding matches `_code_for_output` and the HAL's own fraction-to-code
+    step, so the comparison isolates the clamp. A usable fit is inverted
+    through its own step; without one the nominal span the HAL's affine path
+    uses is inverted instead. ``None`` means the channel has no reference to
+    invert, and the write itself fails there, so no successful response is
+    built from it.
+    """
+    if calibration_applies(calibration):
+        return round((value - calibration.offset_v) / calibration.step_v)
+    reference = channel.reference
+    if reference is None:
+        return None
+    lower = channel.lower_bound
+    return round((value - lower) / (reference - lower) * channel.max_code)
+
+
 def _reading(
     device_id: str,
     channel: int,

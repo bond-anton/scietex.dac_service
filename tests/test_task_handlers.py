@@ -47,6 +47,7 @@ from scietex.dac_service.task_handlers import (
     DacWriteResponse,
 )
 from scietex.dac_service.task_handlers._request import ConfigureUnsupported, error_result
+from scietex.dac_service.task_handlers.write import _round_code
 from scietex.hal.dac import (
     DACCodeError,
     DACError,
@@ -315,7 +316,47 @@ async def test_write_by_code(fake_parts) -> None:
     assert response.output == pytest.approx(1234 * 3.3 / 4095)
     # No fit is configured, so the register span produced the volts.
     assert response.calibrated is False
+    assert response.requested_code == 1234
+    assert response.clamped is False
     assert _device(registry).channels[1].value == 1234
+
+
+@pytest.mark.asyncio
+async def test_write_by_fractional_value_rounds_onto_the_raw_path(fake_parts) -> None:
+    """``value`` is a raw code carried as a float; the worker rounds it, half away from zero."""
+    registry = _registry(_calibrated_settings())
+    result = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "value": 100.5})),
+        capabilities=_capabilities(),
+    )
+
+    response = _decode(result, DacWriteResponse)
+    # Banker's rounding would send the half-step down to 100.
+    assert response.code == 101
+    assert response.requested_code == 101
+    assert response.clamped is False
+    # The raw path bypasses the fit, so the register holds the rounded code.
+    assert _device(registry).channels[0].value == 101
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [(100.5, 101), (-100.5, -101), (0.5, 1), (-0.5, -1), (0.49999999999999994, 0), (4095.0, 4095)],
+)
+def test_fractional_value_rounds_half_away_from_zero(value, code) -> None:
+    assert _round_code(value) == code
+
+
+@pytest.mark.asyncio
+async def test_write_fractional_value_out_of_range_is_terminal(fake_parts) -> None:
+    """A rounded ``value`` beyond the range is an error, never a clamped success."""
+    settings = DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE")})
+    result = await _handler(DacWriteHandler, _registry(settings)).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "value": 4095.6})),
+        capabilities=_capabilities(),
+    )
+
+    assert (result.status, result.error_code, result.retryable) == ("error", "DAC_CODE_OUT_OF_RANGE", False)
 
 
 @pytest.mark.asyncio
@@ -364,7 +405,16 @@ async def test_write_zero_output_is_a_value_not_an_absent_field(fake_parts) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [{}, {"code": 10, "output": 1.0}])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"code": 10, "output": 1.0},
+        {"value": 10.0, "code": 10},
+        {"value": 10.0, "output": 1.0},
+        {"value": 10.0, "code": 10, "output": 1.0},
+    ],
+)
 async def test_write_requires_exactly_one_target(fake_parts, payload) -> None:
     settings = DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE")})
     result = await _handler(DacWriteHandler, _registry(settings)).handle(
@@ -372,6 +422,7 @@ async def test_write_requires_exactly_one_target(fake_parts, payload) -> None:
     )
 
     assert (result.status, result.error_code, result.retryable) == ("error", "INVALID_REQUEST", False)
+    assert "Exactly one of value, code, output" in str(result.error)
 
 
 @pytest.mark.asyncio
@@ -452,6 +503,8 @@ async def test_write_with_output_applies_active_calibration(fake_parts) -> None:
     assert response.code == expected_code
     assert response.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * expected_code + _ACTIVE_CALIBRATION.offset_v)
     assert response.calibrated is True
+    assert response.requested_code == expected_code
+    assert response.clamped is False
     assert _device(registry).channels[0].value == expected_code
 
     # Beyond the fit's range the code clamps; the echo is the model's value at
@@ -464,6 +517,39 @@ async def test_write_with_output_applies_active_calibration(fake_parts) -> None:
     )
     assert clamped.code == 4095
     assert clamped.output == pytest.approx(_ACTIVE_CALIBRATION.step_v * 4095 + _ACTIVE_CALIBRATION.offset_v)
+
+
+@pytest.mark.asyncio
+async def test_write_clamped_output_reports_the_requested_code(fake_parts) -> None:
+    """An output past the fit's range reports both what was asked and the clamp."""
+    registry = _registry(_calibrated_settings())
+    result = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 100.0})),
+        capabilities=_capabilities(),
+    )
+
+    response = _decode(result, DacWriteResponse)
+    requested = round((100.0 - _ACTIVE_CALIBRATION.offset_v) / _ACTIVE_CALIBRATION.step_v)
+    assert response.code == 4095
+    assert response.requested_code == requested
+    assert response.requested_code > response.code
+    assert response.clamped is True
+
+
+@pytest.mark.asyncio
+async def test_write_beyond_the_nominal_span_reports_the_requested_code(fake_parts) -> None:
+    """The HAL's clamped affine path is reported as a clamp too."""
+    settings = DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE", reference=3.3)})
+    registry = _registry(settings)
+    result = await _handler(DacWriteHandler, registry).handle(
+        _task(DAC_WRITE_TASK_NAME, _json({"device_id": "dac0", "output": 3.4})),
+        capabilities=_capabilities(),
+    )
+
+    response = _decode(result, DacWriteResponse)
+    assert response.code == 4095
+    assert response.requested_code == round(3.4 / 3.3 * 4095)
+    assert response.clamped is True
 
 
 @pytest.mark.asyncio

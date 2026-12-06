@@ -1,15 +1,20 @@
-"""``dac:write`` data-plane task: set one channel by code or by output value.
+"""``dac:write`` data-plane task: set one channel by value, code or output.
 
-The request carries exactly one of ``code`` and ``output``. A code goes through
-the HAL's raw-code path, which validates the range, and bypasses the fit's
-inversion: a raw code names the register value, not a target output. An output
-is inverted through the channel's active fit when one is configured, and
-through the HAL's affine, clamped path otherwise, so a value slightly beyond
-the span writes the span's end instead of being rejected.
+The request carries exactly one of ``value``, ``code`` and ``output``. A code
+goes through the HAL's raw-code path, which validates the range, and bypasses
+the fit's inversion: a raw code names the register value, not a target output.
+A ``value`` is the same register quantity carried as a float; the worker rounds
+it half away from zero and writes it through the raw-code path, so no client
+has to round. An output is inverted through the channel's active fit when one
+is configured, and through the HAL's affine, clamped path otherwise, so a value
+slightly beyond the span writes the span's end instead of being rejected.
 
 The response pairs the realized output with ``calibrated``: whether an active
 fit produced those volts or the nominal register span did. A consumer that only
-consumes volts reads the pair and never inspects the code or the fit.
+consumes volts reads the pair and never inspects the code or the fit. It also
+reports ``requested_code``, the code the caller asked for before any clamp, and
+``clamped``, whether a range clamp moved the realized code away from it — so a
+consumer displays what happened instead of deriving it from the request.
 
 A write is refused while a calibration sweep owns the channel: the sweep both
 drives the code and restores it, so a concurrent write would corrupt the
@@ -21,6 +26,8 @@ tick.
 """
 
 import logging
+import math
+from decimal import ROUND_HALF_UP, Decimal
 from typing import ClassVar
 
 import msgspec
@@ -38,6 +45,7 @@ from ..devices import (
     DacDeviceRegistry,
     _code_for_output,
     _output_for_code,
+    _requested_code_for_output,
     calibration_applies,
     read_cached_channel,
 )
@@ -50,19 +58,35 @@ _LOG = logging.getLogger(__name__)
 DAC_WRITE_TASK_NAME = "dac:write"
 
 
+def _round_code(value: float) -> int:
+    """Round a fractional raw code to the nearest integer, half away from zero.
+
+    ``Decimal`` on the exact binary value keeps the tie rule honest, where
+    Python's banker's ``round`` would send ``100.5`` down to ``100``.
+    """
+    if not math.isfinite(value):
+        raise msgspec.ValidationError(f"value must be finite, got {value!r}")
+    return int(Decimal(value).to_integral_value(rounding=ROUND_HALF_UP))
+
+
 class DacWriteRequest(msgspec.Struct, forbid_unknown_fields=True):
     """Request payload for ``dac:write``.
 
     Args:
         device_id: Device to write.
         channel: Output channel index.
-        code: Raw code to write, mutually exclusive with ``output``.
+        code: Raw code to write, mutually exclusive with ``value`` and
+            ``output``.
+        value: Raw code carried as a float, rounded half away from zero and
+            written like ``code``; mutually exclusive with ``code`` and
+            ``output``.
         output: Scaled output in the channel's unit, mutually exclusive with
-            ``code``.
+            ``code`` and ``value``.
     """
 
     device_id: str
     channel: int = 0
+    value: float | None = None
     code: int | None = None
     output: float | None = None
 
@@ -74,6 +98,13 @@ class DacWriteResponse(msgspec.Struct, frozen=True):
         device_id: Device that was written.
         channel: Index that was written.
         code: Raw code the channel holds after the write.
+        requested_code: Code the caller asked for before any clamp: ``code``,
+            or ``value`` rounded half away from zero, or the code an ``output``
+            implies. ``None`` when an uncalibrated channel has no reference to
+            invert, which cannot be a successful write.
+        clamped: Whether the realized ``code`` differs from ``requested_code``
+            because the range clamp moved it. The raw-code paths reject an
+            out-of-range code instead of clamping it.
         output: Output in the channel's unit. It is computed from the code and
             the active fit without a register read, so it is ``None`` only when
             an uncalibrated channel has no reference.
@@ -88,6 +119,8 @@ class DacWriteResponse(msgspec.Struct, frozen=True):
     device_id: str
     channel: int
     code: int
+    requested_code: int | None
+    clamped: bool
     output: float | None
     calibrated: bool
     unit: str
@@ -131,14 +164,23 @@ class DacWriteHandler(TaskHandler):
         """Write one channel and report the state it ended in."""
         try:
             request = decode_request(task_data, DacWriteRequest)
-            require_exactly_one(request, "code", "output")
+            require_exactly_one(request, "value", "code", "output")
             channel = self._devices.channel(request.device_id, request.channel)
             if self._devices.is_calibrating(request.device_id, request.channel):
                 raise ChannelCalibrating(request.device_id, request.channel)
             calibration = self._devices.calibration(request.device_id, request.channel)
             fit = calibration if calibration_applies(calibration) else None
             if request.code is not None:
-                channel.value = request.code
+                requested_code = request.code
+            elif request.value is not None:
+                requested_code = _round_code(request.value)
+            else:
+                requested_code = None
+            if requested_code is not None:
+                channel.value = requested_code
+                # The raw path rejects an out-of-range code, so a successful
+                # write realized exactly the requested code: it never clamps.
+                clamped = False
             else:
                 output_value = request.output
                 assert output_value is not None, "require_exactly_one guarantees an output target"
@@ -156,6 +198,10 @@ class DacWriteHandler(TaskHandler):
                             calibration.step_v,
                         )
                     channel.output = output_value
+                # Derived after the write so a span the HAL rejects cannot be
+                # divided here and misreported as an I/O failure.
+                requested_code = _requested_code_for_output(channel, output_value, fit)
+                clamped = requested_code is not None and requested_code != channel.value
             # `DACChannel.value` asks the bus only on a readable part; a
             # write-only part returns the code cached by the write above
             # (scietex/hal/dac/channel.py:125-136), so this is bus-free there.
@@ -182,6 +228,8 @@ class DacWriteHandler(TaskHandler):
                 device_id=request.device_id,
                 channel=request.channel,
                 code=code,
+                requested_code=requested_code,
+                clamped=clamped,
                 output=output,
                 calibrated=calibrated,
                 unit=str(channel.unit),

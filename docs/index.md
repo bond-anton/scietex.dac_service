@@ -87,16 +87,20 @@ rules, and validation behavior.
 |---|---|---|---|
 | `dac:list` | control | `device_id` (optional; omit to list all) | `devices[]` with `device_id`, `type`, `available`, `error`, `channels`, `resolution`, `max_code`, `unit`, `reference`, `readable` |
 | `dac:read` | data | `device_id`, `channel` (default `0`) | `device_id`, `channel`, `code`, `unit`, `reference`, `max_code` |
-| `dac:write` | data | `device_id`, `channel` (default `0`), exactly one of `code` / `output` | `device_id`, `channel`, `code`, `output`, `calibrated`, `unit`, `max_code` |
+| `dac:write` | data | `device_id`, `channel` (default `0`), exactly one of `value` / `code` / `output` | `device_id`, `channel`, `code`, `requested_code`, `clamped`, `output`, `calibrated`, `unit`, `max_code` |
 | `dac:configure` | control | `device_id`, optional `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output` | `device_id`, `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output_enabled` |
 | `dac:status` | control | `device_id` | geometry, `last_written[]`, `status`, `control` |
 | `dac:calibrate` | data | `device_id`, `adc_service`, `adc_device`, `adc_channel`, `run_id`, `codes`; optional `channel` (default `0`), `settle_ms` (`5`), `samples_per_point` (`1`), `call_timeout_s` (`15`) | `device_id`, `channel`, `code_before`, `restored`, `points`, `fit` |
 
-`dac:write` accepts exactly one of `code` and `output`: a raw code is validated
-against the part's range, an output value is scaled and clamped to the span.
-A write-only part reports `output: null` in the write result because computing
-it would need a register readback. `dac:read` on a write-only part returns
-`DAC_READBACK_ERROR`.
+`dac:write` accepts exactly one of `value`, `code`, and `output`: a raw code is
+validated against the part's range, a `value` is the same raw code carried as a
+float and rounded half away from zero before that same raw path, and an output
+value is scaled and clamped to the span. The response reports `requested_code`
+(the code asked for before any clamp) and `clamped` (whether a range clamp moved
+the realized `code`), so a client displays the outcome instead of recomputing
+it. A write-only part reports `output: null` in the write result because
+computing it would need a register readback. `dac:read` on a write-only part
+returns `DAC_READBACK_ERROR`.
 
 `dac:configure` forwards only the fields present in the request, so an omitted
 field keeps its previous value. The response is decoded from the control

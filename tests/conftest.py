@@ -97,7 +97,10 @@ class FakeDacChannel:
     def output(self, output: float | None) -> None:
         if output is None or self._reference is None:
             return
-        self.value = int(round(output / self._reference * self._max_code))
+        # The HAL clamps an output into the span instead of rejecting it, so the
+        # double must too or the write path's clamp reporting cannot be tested.
+        level = min(max(output, self.lower_bound), self._reference)
+        self.value = int(round(level / self._reference * self._max_code))
 
 
 class FakeDAC:

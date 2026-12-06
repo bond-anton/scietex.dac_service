@@ -55,9 +55,11 @@ service runs in the foreground until `SIGINT` or `SIGTERM`.
 ### 3. Write a channel
 
 Submit a `dac:write` task to the worker with payload
-`{"device_id": "dac0", "channel": 0, "output": 1.5}` — or use `code` for a raw
-value. Exactly one of `code` and `output` must be set. The result carries the
-code the channel holds and, for a write-only part, the scaled output.
+`{"device_id": "dac0", "channel": 0, "output": 1.5}` — or use `value` or `code`
+for a raw register code. Exactly one of `value`, `code`, and `output` must be
+set; `value` may be fractional and the worker rounds it half away from zero.
+The result carries the code the channel holds, the code the request asked for,
+and whether a range clamp moved it.
 
 ## Configuration at a glance
 
@@ -124,7 +126,7 @@ and reports the cached code. The potentiometers additionally take `r_ab` and
 | `dac:status` | control | `device_id` | `device_id`, `type`, `available`, `error`, `readable`, `channels`, `resolution`, `max_code`, `unit`, `reference`, `last_written[]`, `status`, `control` |
 | `dac:configure` | control | `device_id`, optional `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output` | `device_id`, `range`, `slew`, `sr_clock`, `sr_step`, `rext`, `dcen`, `output_enabled` |
 | `dac:read` | data | `device_id`, optional `channel` | `device_id`, `channel`, `code`, `unit`, `reference`, `max_code` |
-| `dac:write` | data | `device_id`, optional `channel`, exactly one of `code`/`output` | `device_id`, `channel`, `code`, `output`, `calibrated`, `unit`, `max_code` |
+| `dac:write` | data | `device_id`, optional `channel`, exactly one of `value`/`code`/`output` | `device_id`, `channel`, `code`, `requested_code`, `clamped`, `output`, `calibrated`, `unit`, `max_code` |
 
 `dac:configure` is only supported by parts that expose a control register; a
 part without one answers `DAC_CONFIGURE_UNSUPPORTED`. A configured device that
