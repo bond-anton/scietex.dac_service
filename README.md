@@ -144,8 +144,11 @@ from the registry's last-written cache and live channel objects only: a
 telemetry tick never touches the bus, so it cannot disturb an in-flight write,
 and a write-only part still reports state. A device that was never written
 reports no channels rather than fabricated zeros. Each channel entry carries
-`quality` — `calibrated` when an active fit produced `output`, `nominal` when
-the register span did (no fit, or a corrupt one). The payload revision is 4.
+`source` — `calibrated` when an active fit produced `output`, `nominal` when
+the register span did (no fit, or a corrupt one), and `null` exactly when
+`output` is `null` because the part has no reference or is write-only. The
+same `source` accompanies the `output` field of every readings-stream sample.
+The payload revision is 5.
 
 ## Container and quadlet
 

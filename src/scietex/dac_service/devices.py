@@ -12,7 +12,7 @@ starting.
 per-channel sampling plan the poll loop consumes. `read_channel` reads a register
 over the bus and `read_cached_channel` answers from the write cache; both share
 `ChannelReading`, so a polled, an on-demand, and a just-written value are scaled
-the same way and report the same quality flag for that scaling. Bus reads take
+the same way and report the same source for that scaling. Bus reads take
 the per-device lock so the poll loop and an on-demand task never interleave two
 SPI transactions on one chip select. The registry itself stays synchronous and
 not thread-safe; the HAL reads are blocking bus transactions by design.
@@ -24,11 +24,17 @@ import logging
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TypeGuard
+from typing import Literal, TypeGuard
 
 from scietex.hal import dac as hal
 
 from .config import DacCalibrationSettings, DacDeviceSettings, DacServiceSettings, strip_calibration
+
+#: Which line produced a channel's output volts: an active calibration fit or
+#: the nominal hardware span. Absence of volts is spelled ``None``, never a
+#: third literal, so a consumer that got a number always has a source and a
+#: consumer that got ``None`` never does.
+Source = Literal["calibrated", "nominal"]
 
 #: Hard bounds on a sampling period. Below 100 ms one converter's blocking
 #: transaction would starve the event loop; above an hour the cadence is
@@ -559,17 +565,19 @@ class DacDeviceRegistry:
 class ChannelReading:
     """One channel's state: the raw code, the output it maps to, and its source.
 
-    ``calibrated`` says which model produced ``output``: an active fit, or the
-    nominal register span. It travels with the reading because the two are
-    computed together, and a consumer must never have to re-derive the choice
-    from the configuration that has since changed.
+    ``source`` names the line that produced ``output``: an active fit, or the
+    nominal register span. It is ``None`` exactly when ``output`` is: no
+    reference, or no fit, leaves nothing to report and no provenance to claim.
+    It travels with the reading because the two are computed together, and a
+    consumer must never have to re-derive the choice from the configuration
+    that has since changed.
     """
 
     device_id: str
     channel: int
     code: int
     output: float | None
-    calibrated: bool
+    source: Source | None
 
 
 def _nominal_output_for_code(channel: hal.DACChannel, code: int) -> float | None:
@@ -598,8 +606,8 @@ def calibration_applies(calibration: DacCalibrationSettings | None) -> TypeGuard
 
     This is the single definition of a usable fit: present, with a positive
     ``step_v``. A non-positive step is a corrupt model and is treated as "no
-    calibration" everywhere — the write path, the code-to-output conversion, and
-    the quality flag that tells a consumer which model produced the volts.
+    calibration" everywhere — the write path and the code-to-output conversion
+    that reports which line produced the volts.
     """
     return calibration is not None and calibration.step_v > 0
 
@@ -608,17 +616,29 @@ def _output_for_code(
     channel: hal.DACChannel,
     code: int,
     calibration: DacCalibrationSettings | None,
-) -> float | None:
-    """Scale ``code`` onto the channel's output, applying the active fit.
+) -> tuple[float | None, Source | None]:
+    """Scale ``code`` onto the channel's output and name the line that did it.
 
     An active fit is absolute, so it replaces the nominal span entirely and
     needs no reference. A non-positive ``step_v`` is a corrupt model and is
     ignored here as well as in the write path, so telemetry never reports volts
     derived from a fit that cannot be applied.
+
+    This is the only place in the package that decides between the two lines,
+    so the value and its reported source cannot disagree: callers forward the
+    pair instead of testing the calibration themselves.
+
+    Returns:
+        ``(volts, "calibrated")`` under a usable fit, ``(volts, "nominal")``
+        when the register span produced them, and ``(None, None)`` when the
+        channel has no reference and no fit.
     """
-    if not calibration_applies(calibration):
-        return _nominal_output_for_code(channel, code)
-    return calibration.step_v * code + calibration.offset_v
+    if calibration_applies(calibration):
+        return calibration.step_v * code + calibration.offset_v, "calibrated"
+    volts = _nominal_output_for_code(channel, code)
+    # Derived from the value itself, not from the reference, so a source can
+    # never be reported next to a missing number or the reverse.
+    return volts, "nominal" if volts is not None else None
 
 
 def _code_for_output(channel: hal.DACChannel, value: float, calibration: DacCalibrationSettings) -> int:
@@ -663,12 +683,13 @@ def _reading(
     calibration: DacCalibrationSettings | None,
 ) -> ChannelReading:
     """Pair a code with the output its channel's active model gives it."""
+    output, source = _output_for_code(hal_channel, code, calibration)
     return ChannelReading(
         device_id=device_id,
         channel=channel,
         code=code,
-        output=_output_for_code(hal_channel, code, calibration),
-        calibrated=calibration_applies(calibration),
+        output=output,
+        source=source,
     )
 
 

@@ -179,9 +179,10 @@ def test_calibration_nominal_v_ignores_active_calibration() -> None:
     for code in (0, 1, 128, 255):
         nominal = _nominal_output_for_code(channel, code)
         assert nominal == pytest.approx(_nominal(code))
-        assert _output_for_code(channel, code, calibration) == pytest.approx(0.019238 * code + 0.01978)
+        volts, source = _output_for_code(channel, code, calibration)
+        assert (volts, source) == (pytest.approx(0.019238 * code + 0.01978), "calibrated")
         if code:
-            assert _output_for_code(channel, code, calibration) != pytest.approx(nominal)
+            assert volts != pytest.approx(nominal)
 
 
 def test_calibration_block_decodes_and_rejects_unknown_fields() -> None:
@@ -256,16 +257,19 @@ async def test_telemetry_reports_calibrated_output(registry: DacDeviceRegistry, 
     read = await read_channel(registry, "dac0", 0)
     assert read.code == 100
     assert read.output == pytest.approx(2.01)
+    assert read.source == "calibrated"
 
     registry.record_write("dac0", 0, 100, 2.01)
     cached = await read_cached_channel(registry, "dac0", 0)
     assert cached is not None
     assert (cached.code, cached.output) == (100, pytest.approx(2.01))
+    assert cached.source == "calibrated"
 
     # The uncalibrated channel of the same device keeps the nominal span.
     registry.channel("dac0", 1).value = 100
     uncalibrated = await read_channel(registry, "dac0", 1)
     assert uncalibrated.output == pytest.approx(100 * 5.0 / 4095)
+    assert uncalibrated.source == "nominal"
 
 
 def test_calibration_accessor_returns_the_configured_fit(registry: DacDeviceRegistry, fake_parts: None) -> None:

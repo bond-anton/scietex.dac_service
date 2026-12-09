@@ -35,20 +35,9 @@ TELEMETRY_TTL: int = 6
 #: Payload revision: 2 added the service/device states and the per-channel
 #: snapshots on top of the open-device list of revision 1; 3 added the
 #: per-device ``channel_count`` of a successfully opened part; 4 added the
-#: per-channel ``quality`` that names the model behind ``output``.
-SCHEMA_VERSION: int = 4
-
-#: Per-channel ``output`` provenance. ``calibrated`` means an active fit
-#: produced the volts, ``nominal`` means the register model did. Spelled the
-#: same as the API's ``calibration_quality`` so a consumer compares strings, not
-#: booleans it has to interpret.
-QUALITY_CALIBRATED: str = "calibrated"
-QUALITY_NOMINAL: str = "nominal"
-
-
-def _quality(calibrated: bool) -> str:
-    """Render the channel's provenance flag as the payload's quality string."""
-    return QUALITY_CALIBRATED if calibrated else QUALITY_NOMINAL
+#: per-channel ``quality``; 5 replaced that string with ``source``, which is
+#: ``None`` when the channel has no voltage at all.
+SCHEMA_VERSION: int = 5
 
 
 def _isoformat(value: datetime | None) -> str | None:
@@ -61,14 +50,14 @@ def _channel_payload(state: DacChannelState) -> dict[str, Any]:
 
     ``value`` mirrors ``code`` as a float for charting; ``output`` stays ``None``
     when the part has no reference or is write-only, so the UI renders a dash
-    instead of a fake zero. ``quality`` says whether an active fit or the
-    nominal register span produced that ``output``.
+    instead of a fake zero. ``source`` names the line that produced ``output``
+    and is ``None`` exactly when ``output`` is, including after a failed read.
     """
     return {
         "value": state.value,
         "code": state.code,
         "output": state.output,
-        "quality": _quality(state.calibrated),
+        "source": state.source,
         "ts": _isoformat(state.ts),
         "error": state.error,
     }

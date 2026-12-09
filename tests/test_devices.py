@@ -5,6 +5,7 @@ import logging
 from dataclasses import replace
 
 import pytest
+from conftest import FakeDacChannel
 
 from scietex.dac_service import devices
 from scietex.dac_service.config import (
@@ -737,7 +738,7 @@ async def test_read_channel_reads_the_register_and_scales_it(registry: DacDevice
     reading = await read_channel(registry, "dac0", 1)
 
     assert reading == ChannelReading(
-        device_id="dac0", channel=1, code=2048, output=pytest.approx(2048 * 3.3 / 4095), calibrated=False
+        device_id="dac0", channel=1, code=2048, output=pytest.approx(2048 * 3.3 / 4095), source="nominal"
     )
 
 
@@ -770,7 +771,7 @@ async def test_read_cached_channel_answers_from_the_write_cache(registry: DacDev
     reading = await read_cached_channel(registry, "dac0", 0)
 
     assert reading == ChannelReading(
-        device_id="dac0", channel=0, code=100, output=pytest.approx(100 * 3.3 / 4095), calibrated=False
+        device_id="dac0", channel=0, code=100, output=pytest.approx(100 * 3.3 / 4095), source="nominal"
     )
 
 
@@ -793,4 +794,69 @@ async def test_read_cached_channel_falls_back_to_the_shadow_code_of_a_write_only
 
     reading = await read_cached_channel(registry, "dac0", 0)
 
-    assert reading == ChannelReading(device_id="dac0", channel=0, code=0, output=0.0, calibrated=False)
+    assert reading == ChannelReading(device_id="dac0", channel=0, code=0, output=0.0, source="nominal")
+
+
+def test_output_for_code_names_the_line_and_follows_the_value() -> None:
+    """The pair never reports a source without a value, or a value without one."""
+    fit = DacCalibrationSettings(slope=0.98, step_v=0.02, offset_v=0.01)
+    corrupt = DacCalibrationSettings(slope=0.98, step_v=0.0, offset_v=0.01)
+    channel = FakeDacChannel(0, reference=5.0)
+    no_reference = FakeDacChannel(0, reference=None, readable=False)
+
+    assert devices._output_for_code(channel, 100, None) == (pytest.approx(100 * 5.0 / 4095), "nominal")
+    assert devices._output_for_code(channel, 100, fit) == (pytest.approx(2.01), "calibrated")
+    # A present but non-positive step is not a fit that can produce volts, so
+    # only the span can name them; deriving the source from "a block exists"
+    # would answer "calibrated" here and fail.
+    assert devices._output_for_code(channel, 100, corrupt) == (
+        pytest.approx(100 * 5.0 / 4095),
+        "nominal",
+    )
+    # A fit is absolute, so it needs no reference; without one and without a
+    # fit there are neither volts nor a line that produced them.
+    assert devices._output_for_code(no_reference, 100, fit) == (pytest.approx(2.01), "calibrated")
+    assert devices._output_for_code(no_reference, 100, None) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_read_channel_reports_nominal_for_a_present_but_unusable_fit(
+    registry: DacDeviceRegistry, fake_parts: None
+) -> None:
+    """A corrupt step is configured yet cannot be the line behind the volts."""
+    registry.rebuild(
+        DacServiceSettings(
+            devices={
+                "dac0": DacDeviceSettings(
+                    type="FAKE",
+                    reference=5.0,
+                    channels=[
+                        DacChannelSettings(
+                            channel=0,
+                            calibration=DacCalibrationSettings(slope=0.98, step_v=0.0, offset_v=0.01),
+                        )
+                    ],
+                )
+            }
+        )
+    )
+    registry.get("dac0").channels[0].value = 100
+
+    reading = await read_channel(registry, "dac0", 0)
+
+    assert reading.output == pytest.approx(100 * 5.0 / 4095)
+    assert reading.source == "nominal"
+
+
+@pytest.mark.asyncio
+async def test_read_cached_channel_reports_no_source_without_voltage(registry: DacDeviceRegistry, fake_parts: None) -> None:
+    """A part with no reference has neither volts nor a line that produced them."""
+    registry.rebuild(DacServiceSettings(devices={"dac0": DacDeviceSettings(type="FAKE")}))
+    registry.get("dac0").channels = (FakeDacChannel(0, reference=None, readable=False),)
+    registry.record_write("dac0", 0, 321, None)
+
+    reading = await read_cached_channel(registry, "dac0", 0)
+
+    assert reading is not None
+    assert (reading.output, reading.source) == (None, None)
+    assert (reading.source is None) == (reading.output is None)

@@ -208,12 +208,13 @@ class DacWriteHandler(TaskHandler):
             code = channel.value
             # The fit (or the nominal span) is applied here instead of reading
             # `DACChannel.output`, which would ask a readable part for a second
-            # bus transaction.
-            output = _output_for_code(channel, code, fit)
+            # bus transaction. The reported flag is read off the conversion's
+            # own source, never re-derived from the configuration.
+            output, source = _output_for_code(channel, code, fit)
             # A raw-code write bypasses the fit for the code, but its echoed
             # volts still come from the fit when one applies, so the flag
             # describes the echo, not the request form.
-            calibrated = fit is not None
+            calibrated = source == "calibrated"
         except Exception as exc:
             return error_result(exc)
         self._devices.record_write(request.device_id, request.channel, code, output)

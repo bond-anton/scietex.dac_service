@@ -45,6 +45,7 @@ from .devices import (
     ChannelReading,
     DacChannelPlan,
     DacDeviceRegistry,
+    Source,
     poll_plan,
     read_cached_channel,
     read_channel,
@@ -97,6 +98,11 @@ def encode_code(code: int | None) -> bytes:
     return b"" if code is None else repr(code).encode()
 
 
+def encode_source(source: Source | None) -> bytes:
+    """Encode an output source: ``b""`` for `None`, otherwise its literal."""
+    return b"" if source is None else source.encode("ascii")
+
+
 class DacChannelState(msgspec.Struct):
     """Last outcome of one sampled output.
 
@@ -104,15 +110,16 @@ class DacChannelState(msgspec.Struct):
     the telemetry builder reads them without a copy. ``value`` mirrors ``code``
     as a float for charting; ``output`` stays ``None`` when the part has no
     reference, so the UI renders a dash instead of a guessed zero.
-    ``calibrated`` is the provenance of ``output``: an active fit produced it,
-    or the nominal register span did. It is copied from the reading, so a
-    consumer never re-derives it from a configuration that may have changed.
+    ``source`` names the line that produced ``output``: an active fit, or the
+    nominal register span, and it is ``None`` exactly when ``output`` is. It is
+    copied from the reading, so a consumer never re-derives it from a
+    configuration that may have changed.
     """
 
     value: float | None = None
     code: int | None = None
     output: float | None = None
-    calibrated: bool = False
+    source: Source | None = None
     ts: datetime | None = None
     error: str | None = None
 
@@ -316,7 +323,7 @@ class DacPoller:
         channel_state.value = float(reading.code)
         channel_state.code = reading.code
         channel_state.output = reading.output
-        channel_state.calibrated = reading.calibrated
+        channel_state.source = reading.source
         channel_state.ts = now
         channel_state.error = None
         state.state = STATE_OK
@@ -333,11 +340,13 @@ class DacPoller:
             state.state = STATE_ERROR
         channel_state = state.channels.setdefault(channel, DacChannelState())
         # The state is unknown after a failed frame: clearing it makes the UI
-        # render a gap with the error badge instead of a stale number.
+        # render a gap with the error badge instead of a stale number. The
+        # source follows the cleared output, so no entry claims a line produced
+        # a value it does not have.
         channel_state.value = None
         channel_state.code = None
         channel_state.output = None
-        channel_state.calibrated = False
+        channel_state.source = None
         channel_state.ts = now
         channel_state.error = str(exc)
         self._logger.warning("Failed to read DAC %s[%d]: %s", device_id, channel, exc)
@@ -369,6 +378,7 @@ class DacPoller:
                 (b"value", encode_value(float(reading.code))),
                 (b"code", encode_code(reading.code)),
                 (b"output", encode_value(reading.output)),
+                (b"source", encode_source(reading.source)),
             ],
             StreamAddOptions(trim=TrimByMaxLen(exact=False, threshold=self._stream_maxlen)),
         )

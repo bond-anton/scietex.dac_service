@@ -226,12 +226,8 @@ class DacCalibrateHandler(TaskHandler):
 
     def _record(self, request: DacCalibrateRequest, channel: DACChannel, code: int) -> None:
         """Cache the swept code so telemetry describes the live output mid-run."""
-        self._devices.record_write(
-            request.device_id,
-            request.channel,
-            code,
-            _output_for_code(channel, code, self._devices.calibration(request.device_id, request.channel)),
-        )
+        output, _ = _output_for_code(channel, code, self._devices.calibration(request.device_id, request.channel))
+        self._devices.record_write(request.device_id, request.channel, code, output)
 
     async def _measure(self, request: DacCalibrateRequest) -> float:
         """Read the settled output once, retrying one transient failure.

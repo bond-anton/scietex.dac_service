@@ -14,6 +14,7 @@ from scietex.dac_service.poller import (
     DacPoller,
     backoff_ms,
     encode_code,
+    encode_source,
     encode_value,
     readings_key,
 )
@@ -107,6 +108,13 @@ def test_encode_code_is_the_decimal_digits() -> None:
     assert encode_code(4095) == b"4095"
 
 
+def test_encode_source_is_the_literal_or_empty() -> None:
+    """A source is its literal; ``None`` stays an empty field, like the output."""
+    assert encode_source(None) == b""
+    assert encode_source("calibrated") == b"calibrated"
+    assert encode_source("nominal") == b"nominal"
+
+
 @pytest.mark.parametrize(
     ("interval_ms", "failures", "expected"),
     [
@@ -170,6 +178,7 @@ async def test_per_channel_cadence_publishes_to_each_stream(fake_parts) -> None:
     assert fields[1] == (b"value", b"11.0")
     assert fields[2] == (b"code", b"11")
     assert fields[3][0] == b"output"
+    assert fields[4] == (b"source", b"nominal")
     assert client.xadd_args[0][1:5] == ["MAXLEN", "~", "10000", "*"]
 
 
@@ -321,7 +330,9 @@ async def test_write_only_part_publishes_the_cached_code_with_empty_output(fake_
     assert fields[1] == (b"value", b"321.0")
     assert fields[2] == (b"code", b"321")
     assert fields[3] == (b"output", b"")
+    assert fields[4] == (b"source", b"")
     assert poller.states["dac0"].channels[0].output is None
+    assert poller.states["dac0"].channels[0].source is None
 
 
 @pytest.mark.asyncio

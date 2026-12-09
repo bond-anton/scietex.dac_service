@@ -127,12 +127,14 @@ The worker publishes to
 TTL (so a single missed beat does not expire the key). The snapshot lists every
 configured device with its open state, `type`, `channel_count` (the part's output
 count, omitted when the device never opened), and per-channel `value`, `code`,
-`output`, `quality`, `ts`, and `error`. `quality` is `calibrated` when an active
-fit produced the `output` volts and `nominal` when the register span did — no fit
-configured, or a corrupt one with a non-positive step. Channel entries come from the in-memory
+`output`, `source`, `ts`, and `error`. `source` is `calibrated` when an active
+fit produced the `output` volts, `nominal` when the register span did — no fit
+configured, or a corrupt one with a non-positive step — and `null` exactly when
+`output` is `null`. The same `source` rides along in every readings-stream
+sample next to its `output`. Channel entries come from the in-memory
 last-written cache; the bus is never touched during a telemetry tick, and a
-channel that was never written has no entry. Telemetry payload revision 4
-carries the per-channel `quality`.
+channel that was never written has no entry. Telemetry payload revision 5
+carries the per-channel `source`.
 
 ## Documentation
 
